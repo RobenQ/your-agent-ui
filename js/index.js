@@ -7,7 +7,7 @@
  *   2. SessionStore  会话持久化（localStorage）
  *   3. state         运行时状态
  *   4. UI            渲染层（消息 / 会话列表 / 状态栏）
- *   5. Transport     协议适配层（SSE / HTTP / WebSocket 统一接口）
+ *   5. Transport     SSE 传输层
  *   6. Controller    发送入口 + 中断审批循环
  * ------------------------------------------------------------
  */
@@ -16,13 +16,10 @@
 
 	// ==================== 1. 配置 ====================
 	const DEFAULT_CONFIG = {
-		baseUrl: "http://192.168.124.6:8090",
+		baseUrl: "http://127.0.0.1:8090",
 		paths: {
 			sse: "/chat/invoke_stream",
 			sseResume: "/chat/resume_stream",
-			ws: "/chat/ws",
-			http: "/chat/invoke",
-			httpResume: "/chat/resume",
 		},
 	};
 
@@ -36,14 +33,10 @@
 			params.get("base") ||
 			localStorage.getItem("agent_base_url") ||
 			DEFAULT_CONFIG.baseUrl;
-		const wsBase = base.replace(/^http/, "ws");
 		const p = DEFAULT_CONFIG.paths;
 		return {
 			sseUrl: base + p.sse,
 			sseResumeUrl: base + p.sseResume,
-			wsUrl: wsBase + p.ws,
-			httpUrl: base + p.http,
-			httpResumeUrl: base + p.httpResume,
 		};
 	}
 
@@ -145,10 +138,8 @@
 	// ==================== 3. 运行时状态 ====================
 	const state = {
 		threadId: null,
-		protocol: "sse",
 		isStreaming: false,
 		abortController: null,
-		ws: null,
 		currentSession: null,
 	};
 
@@ -157,12 +148,8 @@
 		chatContainer: document.getElementById("chatContainer"),
 		userInput: document.getElementById("userInput"),
 		sendBtn: document.getElementById("sendBtn"),
-		statusBar: document.getElementById("statusBar"),
 		sessionListEl: document.getElementById("sessionList"),
-		protocolGroup: document.getElementById("protocolGroup"),
 	};
-
-	const PROTOCOL_LABELS = { sse: "SSE", http: "HTTP", ws: "WebSocket" };
 
 	function escapeHtml(str) {
 		return String(str).replace(
@@ -813,16 +800,9 @@
 		dom.sendBtn.textContent = streaming ? "停止" : "发送";
 		dom.sendBtn.classList.toggle("stop", streaming);
 		dom.sendBtn.disabled = false;
-		dom.protocolGroup
-			.querySelectorAll("button")
-			.forEach((b) => (b.disabled = streaming));
 	}
 
-	function setStatus(text) {
-		if (dom.statusBar) dom.statusBar.textContent = text;
-	}
-
-	// ==================== 5. 协议适配层 ====================
+	// ==================== 5. SSE 传输层 ====================
 	/**
 	 * 统一事件处理（不含 interrupt）。
 	 * @param {object} data 服务端事件
@@ -1021,7 +1001,6 @@
 		return { div, cursor };
 	}
 
-	// ---- SSE ----
 	async function sendBySSE(message, agentDiv, ctx) {
 		return consumeSSE(
 			CONFIG.sseUrl,
@@ -1046,122 +1025,6 @@
 			const body = { thread_id: state.threadId, resume: answer };
 			if (interruptInfo?.id) body.interrupt_id = interruptInfo.id;
 			return await consumeSSE(CONFIG.sseResumeUrl, body, div, ctx);
-		} finally {
-			cursor.remove();
-			setNodeLoading(div, false);
-			// 恢复阶段产生的 agent 内容也记入本轮，避免刷新后丢失
-			const text = div.querySelector(".content")?.textContent || "";
-			if (text) ctx.extraMsgs.push({ role: "agent", content: text, node: ctx.node || "agent" });
-			renderAgentMarkdown(div);
-		}
-	}
-
-	// ---- HTTP ----
-	async function sendByHTTP(message, agentDiv, ctx) {
-		state.abortController = new AbortController();
-		const response = await fetch(CONFIG.httpUrl, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Accept: "application/json",
-			},
-			body: JSON.stringify({ message, thread_id: state.threadId }),
-			signal: state.abortController.signal,
-		});
-		if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-		const data = await response.json();
-		if (data.content) appendToMessage(agentDiv, data.content);
-		return data.interrupt || null;
-	}
-
-	async function resumeByHTTP(interruptInfo, answer, ctx) {
-		// 恢复统一走 SSE，保证连续中断可流式处理
-		return resumeBySSE(interruptInfo, answer, ctx);
-	}
-
-	// ---- WebSocket ----
-	/**
-	 * 通用 WS 会话：发送 payload，消费事件直到 done/close。
-	 * @param {object} payload 首帧数据
-	 * @param {HTMLElement} agentDiv
-	 * @param {object} ctx
-	 */
-	function runWebSocket(payload, agentDiv, ctx) {
-		return new Promise((resolve, reject) => {
-			let interruptInfo = null;
-			let finished = false;
-
-			const ws = new WebSocket(CONFIG.wsUrl);
-			state.ws = ws;
-			const cleanup = () => {
-				if (state.ws === ws) state.ws = null;
-			};
-
-			ws.onopen = () => ws.send(JSON.stringify(payload));
-
-			ws.onmessage = (event) => {
-				let data;
-				try {
-					data = JSON.parse(event.data);
-				} catch (e) {
-					console.warn("WS 消息解析失败:", event.data, e);
-					return;
-				}
-				try {
-					if (data.type === "interrupt") {
-						interruptInfo = data;
-					} else if (data.type === "done") {
-						finished = true;
-						ws.close();
-						cleanup();
-						resolve(interruptInfo);
-					} else {
-						handleEvent(data, agentDiv, ctx);
-					}
-				} catch (e) {
-					console.error("WS 事件处理失败:", data, e);
-				}
-			};
-
-			ws.onerror = () => {
-				cleanup();
-				if (!finished) {
-					finished = true;
-					reject(new Error("WebSocket 连接失败"));
-				}
-			};
-
-			ws.onclose = () => {
-				cleanup();
-				if (!finished) {
-					finished = true;
-					// 未收到 done 就关闭：视为异常结束
-					reject(new Error("WebSocket 连接意外关闭"));
-				}
-			};
-		});
-	}
-
-	async function sendByWebSocket(message, agentDiv, ctx) {
-		return runWebSocket(
-			{ message, thread_id: state.threadId },
-			agentDiv,
-			ctx
-		);
-	}
-
-	async function resumeByWebSocket(interruptInfo, answer, ctx) {
-		const { div, cursor } = createAgentBubble();
-		beginTurn(ctx);
-		try {
-			const payload = {
-				type: "resume",
-				thread_id: state.threadId,
-				resume: answer,
-			};
-			if (interruptInfo?.id) payload.interrupt_id = interruptInfo.id;
-			return await runWebSocket(payload, div, ctx);
 		} finally {
 			cursor.remove();
 			setNodeLoading(div, false);
@@ -1257,7 +1120,6 @@
 	async function sendMessage() {
 		if (state.isStreaming) {
 			state.abortController?.abort();
-			if (state.ws) state.ws.close();
 			return;
 		}
 
@@ -1285,29 +1147,11 @@
 		setStreaming(true);
 
 		try {
-			switch (state.protocol) {
-				case "sse":
-					await runStreamAndHandleInterrupts(
-						(c) => sendBySSE(message, agentDiv, c),
-						resumeBySSE,
-						ctx
-					);
-					break;
-				case "http":
-					await runStreamAndHandleInterrupts(
-						(c) => sendByHTTP(message, agentDiv, c),
-						resumeByHTTP,
-						ctx
-					);
-					break;
-				case "ws":
-					await runStreamAndHandleInterrupts(
-						(c) => sendByWebSocket(message, agentDiv, c),
-						resumeByWebSocket,
-						ctx
-					);
-					break;
-			}
+			await runStreamAndHandleInterrupts(
+				(c) => sendBySSE(message, agentDiv, c),
+				resumeBySSE,
+				ctx
+			);
 		} catch (err) {
 			if (err.name !== "AbortError") {
 				appendToMessage(agentDiv, `\n[错误] ${err.message}`);
@@ -1331,7 +1175,6 @@
 	function clearChat() {
 		if (state.isStreaming) {
 			state.abortController?.abort();
-			if (state.ws) state.ws.close();
 		}
 		const s = SessionStore.create();
 		state.currentSession = s;
@@ -1341,22 +1184,6 @@
 	}
 
 	// ==================== 事件绑定 ====================
-	dom.protocolGroup.querySelectorAll("button").forEach((btn) => {
-		btn.addEventListener("click", () => {
-			if (state.isStreaming) return;
-			const protocol = btn.dataset.protocol;
-			state.protocol = protocol;
-			dom.protocolGroup
-				.querySelectorAll("button")
-				.forEach((b) => b.classList.toggle("active", b === btn));
-			if (state.ws) {
-				state.ws.close();
-				state.ws = null;
-			}
-			setStatus(`协议：${PROTOCOL_LABELS[protocol]}`);
-		});
-	});
-
 	dom.userInput.addEventListener("keydown", (e) => {
 		if (e.key === "Enter" && !e.shiftKey) {
 			e.preventDefault();
@@ -1372,11 +1199,9 @@
 
 	dom.sendBtn.addEventListener("click", sendMessage);
 
-	// 新建会话 / 新建对话
+	// 新建会话
 	const newSessionBtn = document.getElementById("newSessionBtn");
-	const clearBtn = document.getElementById("clearBtn");
 	if (newSessionBtn) newSessionBtn.addEventListener("click", clearChat);
-	if (clearBtn) clearBtn.addEventListener("click", clearChat);
 
 	// 暴露给控制台调试使用
 	window.clearChat = clearChat;
@@ -1393,6 +1218,5 @@
 			state.threadId = s.id;
 			renderSessionList();
 		}
-		setStatus(`协议：${PROTOCOL_LABELS[state.protocol]}`);
 	})();
 })();

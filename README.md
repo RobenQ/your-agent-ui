@@ -6,7 +6,7 @@
 
 ## 功能
 
-- 三种通信协议：**SSE** / **HTTP** / **WebSocket**（可切换）
+- **SSE** 流式通信
 - 流式输出（token 逐字渲染 + 光标动画）
 - **Markdown 渲染**（标题、粗体/斜体、代码块、表格、列表、引用、链接等）
 - 工具调用展示（`tool_start` / `tool_end`，**可折叠气泡，默认折叠**）
@@ -39,11 +39,8 @@ your-agent-ui/
 |---|---|---|
 | SSE | `POST /chat/invoke_stream` | 首次发送，`text/event-stream` |
 | SSE | `POST /chat/resume_stream` | 审批后恢复 |
-| HTTP | `POST /chat/invoke` | 首次发送，JSON 响应 |
-| HTTP | `POST /chat/resume` | 审批后恢复 |
-| WS | `ws://.../chat/ws` | 双向流式 |
 
-事件格式（SSE / WS 一致）：
+SSE 事件格式：
 
 ```json
 { "type": "token", "content": "..." }
@@ -62,8 +59,6 @@ your-agent-ui/
 - 修复「流式中新建会话导致内容串会话」问题（会话快照校验）
 - 历史重放完整保留 node 标签 / tool 消息 / 审批记录
 - SSE 解析兼容 `data:` 无空格、多行、`[DONE]`，解析失败不再静默吞错
-- WebSocket 未收到 `done` 即关闭时按异常处理（不再误判为正常结束）
-- 抽出统一协议适配层，消除 WS 首次/恢复的重复代码
 - 滚动节流（requestAnimationFrame）、错误气泡样式、无障碍属性
 - 后端地址可配置化
 
@@ -89,7 +84,6 @@ your-agent-ui/
 1. 打开浏览器控制台，查看是否有 `[agent-ui] 未处理的事件类型:` 日志——若有，说明后端事件名不是 `tool_start`/`tool_end`。
 2. 查看是否有 `事件处理失败:` 错误——已做保护，单个事件异常不会中断整个流。
 3. 确认后端确实发送了 `tool_start` / `tool_end` 事件（可在 Network → EventStream 中查看）。
-4. 若使用 HTTP 协议，当前实现只渲染最终 `content`，不展示工具调用（需后端在 JSON 中返回工具信息）。
 
 ## Markdown 渲染
 

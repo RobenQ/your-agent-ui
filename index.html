@@ -21,18 +21,9 @@
 <main class="chat-main">
 	<div class="header">
 		<span class="title">🤖 your-agent</span>
-		<div class="controls">
-			<div class="protocol-group" id="protocolGroup" role="group" aria-label="通信协议">
-				<button data-protocol="sse" class="active" aria-pressed="true">SSE</button>
-				<button data-protocol="http" aria-pressed="false">HTTP</button>
-				<button data-protocol="ws" aria-pressed="false">WebSocket</button>
-			</div>
-			<button class="clear" id="clearBtn">新建对话</button>
-		</div>
 	</div>
 
 	<div class="chat-container" id="chatContainer" role="log" aria-live="polite"></div>
-	<div class="status-bar" id="statusBar">协议：SSE</div>
 
 	<div class="input-area">
 		<textarea id="userInput" rows="1" placeholder="输入消息，Enter 发送，Shift+Enter 换行" aria-label="消息输入框"></textarea>
