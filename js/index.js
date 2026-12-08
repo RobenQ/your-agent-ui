@@ -20,6 +20,7 @@
 		paths: {
 			sse: "/chat/invoke_stream",
 			sseResume: "/chat/resume_stream",
+			cancel: "/chat/{thread_id}/cancel",
 		},
 	};
 
@@ -37,6 +38,12 @@
 		return {
 			sseUrl: base + p.sse,
 			sseResumeUrl: base + p.sseResume,
+			cancelUrl(threadId) {
+				return base + p.cancel.replace(
+					"{thread_id}",
+					encodeURIComponent(threadId)
+				);
+			},
 		};
 	}
 
@@ -46,6 +53,7 @@
 	const STORAGE_KEY = "agent_chat_sessions";
 	const MAX_SESSIONS = 15;
 	const MAX_MESSAGES = 200;
+	const MAX_INPUT_LINES = 8;
 
 	const SessionStore = {
 		loadAll() {
@@ -137,10 +145,8 @@
 
 	// ==================== 3. 运行时状态 ====================
 	const state = {
-		threadId: null,
-		isStreaming: false,
-		abortController: null,
 		currentSession: null,
+		runs: new Map(),
 	};
 
 	// ==================== 4. UI 层 ====================
@@ -212,6 +218,25 @@
 		});
 	}
 
+	function resizeUserInput() {
+		const input = dom.userInput;
+		const style = getComputedStyle(input);
+		const lineHeight =
+			parseFloat(style.lineHeight) || parseFloat(style.fontSize) * 1.5;
+		const borderHeight =
+			parseFloat(style.borderTopWidth) + parseFloat(style.borderBottomWidth);
+		const paddingHeight =
+			parseFloat(style.paddingTop) + parseFloat(style.paddingBottom);
+		const maxHeight =
+			lineHeight * MAX_INPUT_LINES + paddingHeight + borderHeight;
+
+		input.style.height = "auto";
+		const contentHeight = input.scrollHeight + borderHeight;
+		const hasOverflow = contentHeight > maxHeight;
+		input.style.height = Math.min(contentHeight, maxHeight) + "px";
+		input.style.overflowY = hasOverflow ? "auto" : "hidden";
+	}
+
 	/** 创建节点标签旁的 loading 转圈元素 */
 	function createNodeSpinner() {
 		const spinner = document.createElement("span");
@@ -239,6 +264,59 @@
 			agentDiv.classList.remove("streaming");
 			agentDiv.classList.add("done");
 		}
+	}
+
+	/** 创建 reasoning 折叠区；流式生成时展开，完成后自动收起。 */
+	function createReasoningBlock(reasoning = "", streaming = false) {
+		const details = document.createElement("details");
+		details.className = "reasoning";
+		details.open = streaming;
+
+		const summary = document.createElement("summary");
+		summary.innerHTML = `
+			<span class="reasoning-title">思考过程</span>
+			<span class="reasoning-status">${streaming ? "生成中" : "已完成"}</span>
+		`;
+
+		const content = document.createElement("div");
+		content.className = "reasoning-content";
+		content.textContent = reasoning;
+
+		details.appendChild(summary);
+		details.appendChild(content);
+		return details;
+	}
+
+	function ensureReasoningBlock(agentDiv) {
+		let details = agentDiv.querySelector(".reasoning");
+		if (details) return details;
+
+		details = createReasoningBlock("", true);
+		const content = agentDiv.querySelector(":scope > .content");
+		agentDiv.insertBefore(details, content || null);
+		return details;
+	}
+
+	function appendReasoning(agentDiv, delta) {
+		if (delta == null) return;
+		const details = ensureReasoningBlock(agentDiv);
+		const content = details.querySelector(".reasoning-content");
+		if (content) {
+			content.textContent += String(delta);
+			// reasoning 超出最大高度后，始终跟随最新的流式内容。
+			content.scrollTop = content.scrollHeight;
+		}
+		details.open = true;
+		scrollToBottom();
+	}
+
+	function finalizeReasoning(agentDiv) {
+		const details = agentDiv && agentDiv.querySelector(".reasoning");
+		if (!details) return;
+		const status = details.querySelector(".reasoning-status");
+		if (status) status.textContent = "已完成";
+		details.classList.add("done");
+		details.open = false;
 	}
 
 	/**
@@ -269,6 +347,9 @@
 				div.classList.add("streaming");
 			}
 			div.appendChild(tag);
+			if (msg.reasoning) {
+				div.appendChild(createReasoningBlock(msg.reasoning, false));
+			}
 		}
 
 		const text = document.createElement("span");
@@ -284,7 +365,7 @@
 		}
 		div.appendChild(text);
 
-		dom.chatContainer.appendChild(div);
+		(opts.container || dom.chatContainer).appendChild(div);
 		scrollToBottom();
 		return div;
 	}
@@ -340,7 +421,7 @@
 	 *     </div>
 	 *   </div>
 	 */
-	function createToolGroup() {
+	function createToolGroup(container = dom.chatContainer) {
 		const group = document.createElement("div");
 		group.className = "message tool-group collapsible collapsed";
 
@@ -376,7 +457,7 @@
 		group._header = header;
 		group._items = [];
 
-		dom.chatContainer.appendChild(group);
+		container.appendChild(group);
 		scrollToBottom();
 		return group;
 	}
@@ -550,9 +631,15 @@
 	 * @param {object} opts { record?, node?, msg? }  msg 为完整消息对象（优先）
 	 */
 	function addMessage(role, content = "", opts = {}) {
-		const { record = true, node = null, msg: fullMsg = null, loading = false } = opts;
+		const {
+			record = true,
+			node = null,
+			msg: fullMsg = null,
+			loading = false,
+			container = dom.chatContainer,
+		} = opts;
 		const msg = fullMsg || { role, content, node };
-		const div = renderMessage(msg, { loading });
+		const div = renderMessage(msg, { loading, container });
 
 		if (record && state.currentSession) {
 			state.currentSession.messages.push(msg);
@@ -650,7 +737,7 @@
 
 	/** 进入重命名编辑态 */
 	function startRename(item, session) {
-		if (state.isStreaming) return;
+		if (state.runs.has(session.id)) return;
 		if (item.querySelector(".session-rename-input")) return; // 已在编辑中
 
 		const main = item.querySelector(".session-main");
@@ -708,8 +795,8 @@
 
 	/** 删除会话（带二次确认） */
 	function deleteSession(sessionId) {
-		if (state.isStreaming) {
-			alert("正在生成回复，请先停止后再删除会话");
+		if (state.runs.has(sessionId)) {
+			alert("该会话正在生成回复，请先停止后再删除");
 			return;
 		}
 		const session = SessionStore.get(sessionId);
@@ -729,7 +816,6 @@
 				// 没有会话了，新建一个
 				const s = SessionStore.create();
 				state.currentSession = s;
-				state.threadId = s.id;
 				dom.chatContainer.innerHTML = "";
 				renderSessionList();
 			}
@@ -744,12 +830,10 @@
 	 * 的所有工具调用渲染到同一个工具组。
 	 */
 	function switchSession(sessionId) {
-		if (state.isStreaming) return;
 		const session = SessionStore.get(sessionId);
 		if (!session) return;
 
 		state.currentSession = session;
-		state.threadId = session.id;
 
 		dom.chatContainer.innerHTML = "";
 
@@ -780,8 +864,14 @@
 			currentTurnKey = null;
 			renderMessage(m);
 		});
+		// 执行中的轮次保留独立 DOM；切回原会话时恢复实时渲染。
+		const activeRun = state.runs.get(session.id);
+		if (activeRun) {
+			dom.chatContainer.appendChild(activeRun.container);
+		}
 		scrollToBottom();
 		renderSessionList();
+		refreshComposerState();
 	}
 
 	function renderInterruptRecord(m) {
@@ -795,11 +885,21 @@
 		dom.chatContainer.appendChild(div);
 	}
 
-	function setStreaming(streaming) {
-		state.isStreaming = streaming;
-		dom.sendBtn.textContent = streaming ? "停止" : "发送";
-		dom.sendBtn.classList.toggle("stop", streaming);
-		dom.sendBtn.disabled = false;
+	function refreshComposerState() {
+		const currentRun = state.currentSession
+			? state.runs.get(state.currentSession.id)
+			: null;
+		dom.sendBtn.textContent = currentRun
+			? currentRun.stopRequested
+				? "停止中"
+				: "停止"
+			: "发送";
+		dom.sendBtn.classList.toggle("stop", Boolean(currentRun));
+		dom.sendBtn.disabled = Boolean(currentRun?.stopRequested);
+		dom.sendBtn.setAttribute(
+			"aria-label",
+			currentRun ? "停止当前会话" : "发送消息"
+		);
 	}
 
 	// ==================== 5. SSE 传输层 ====================
@@ -811,7 +911,13 @@
 	 */
 	function handleEvent(data, agentDiv, ctx) {
 		switch (data.type) {
+			case "reasoning": {
+				appendReasoning(agentDiv, data.content);
+				break;
+			}
 			case "token": {
+				// 正文开始输出意味着思考阶段结束，收起思考区避免抢占阅读空间。
+				finalizeReasoning(agentDiv);
 				const content = agentDiv.querySelector(".content");
 				if (content) content.textContent += data.content;
 				scrollToBottom();
@@ -842,7 +948,7 @@
 					turnId: ctx.turnId,
 				};
 
-				if (!ctx.toolGroup) ctx.toolGroup = createToolGroup();
+				if (!ctx.toolGroup) ctx.toolGroup = createToolGroup(ctx.container);
 				const entry = appendToolItem(ctx.toolGroup, msg, { autoExpand: true });   // 拿到 entry
 
 				ctx.toolBubbles = ctx.toolBubbles || {};
@@ -917,7 +1023,7 @@
 						toolCallId: callId,
 						turnId: ctx.turnId,
 					};
-					if (!ctx.toolGroup) ctx.toolGroup = createToolGroup();
+					if (!ctx.toolGroup) ctx.toolGroup = createToolGroup(ctx.container);
 					appendToolItem(ctx.toolGroup, msg, { autoExpand: true });
 					ctx.extraMsgs.push(msg);
 				}
@@ -941,7 +1047,8 @@
 	 * @returns {Promise<object|null>} 第一个 interrupt 事件
 	 */
 	async function consumeSSE(url, body, agentDiv, ctx) {
-		state.abortController = new AbortController();
+		const abortController = new AbortController();
+		ctx.run.abortController = abortController;
 		const interrupts = [];
 
 		const response = await fetch(url, {
@@ -951,7 +1058,7 @@
 				Accept: "text/event-stream",
 			},
 			body: JSON.stringify(body),
-			signal: state.abortController.signal,
+			signal: abortController.signal,
 		});
 		if (!response.ok) throw new Error(`HTTP ${response.status}`);
 
@@ -993,8 +1100,12 @@
 	}
 
 	/** 创建带光标 + 节点 loading 转圈的 agent 气泡 */
-	function createAgentBubble() {
-		const div = addMessage("agent", "", { record: false, loading: true });
+	function createAgentBubble(container = dom.chatContainer) {
+		const div = addMessage("agent", "", {
+			record: false,
+			loading: true,
+			container,
+		});
 		const cursor = document.createElement("span");
 		cursor.className = "cursor";
 		div.appendChild(cursor);
@@ -1004,7 +1115,7 @@
 	async function sendBySSE(message, agentDiv, ctx) {
 		return consumeSSE(
 			CONFIG.sseUrl,
-			{ message, thread_id: state.threadId },
+			{ message, thread_id: ctx.session.id },
 			agentDiv,
 			ctx
 		);
@@ -1019,25 +1130,35 @@
 	}
 
 	async function resumeBySSE(interruptInfo, answer, ctx) {
-		const { div, cursor } = createAgentBubble();
+		const { div, cursor } = createAgentBubble(ctx.container);
 		beginTurn(ctx);
 		try {
-			const body = { thread_id: state.threadId, resume: answer };
+			const body = { thread_id: ctx.session.id, resume: answer };
 			if (interruptInfo?.id) body.interrupt_id = interruptInfo.id;
 			return await consumeSSE(CONFIG.sseResumeUrl, body, div, ctx);
 		} finally {
 			cursor.remove();
 			setNodeLoading(div, false);
+			finalizeReasoning(div);
 			// 恢复阶段产生的 agent 内容也记入本轮，避免刷新后丢失
 			const text = div.querySelector(".content")?.textContent || "";
-			if (text) ctx.extraMsgs.push({ role: "agent", content: text, node: ctx.node || "agent" });
+			const reasoning =
+				div.querySelector(".reasoning-content")?.textContent || "";
+			if (text || reasoning) {
+				ctx.extraMsgs.push({
+					role: "agent",
+					content: text,
+					reasoning,
+					node: ctx.node || "agent",
+				});
+			}
 			renderAgentMarkdown(div);
 		}
 	}
 
 	// ==================== 6. 中断审批 + 主流程 ====================
-	function waitForInterruptApproval(interruptInfo) {
-		return new Promise((resolve) => {
+	function waitForInterruptApproval(interruptInfo, ctx) {
+		return new Promise((resolve, reject) => {
 			const payload = interruptInfo?.value;
 			const display =
 				typeof payload === "string"
@@ -1056,10 +1177,14 @@
           <button class="reject">拒绝</button>
         </div>
       `;
-			dom.chatContainer.appendChild(div);
+			ctx.container.appendChild(div);
 			scrollToBottom();
 
-			const finish = (answer, label) => {
+			let settled = false;
+			const finish = (answer, label, cancelled = false) => {
+				if (settled) return;
+				settled = true;
+				ctx.run.cancelWait = null;
 				const actions = div.querySelector(".actions");
 				if (actions) actions.remove();
 
@@ -1069,18 +1194,23 @@
 				div.appendChild(result);
 
 				// 审批记录写入会话（作为 interrupt 类型，便于重放）
-				if (state.currentSession) {
-					state.currentSession.messages.push({
+				if (ctx.session) {
+					ctx.session.messages.push({
 						role: "interrupt",
 						content: display,
 						result: label,
 					});
-					SessionStore.update(state.currentSession);
+					SessionStore.update(ctx.session);
 					renderSessionList();
 				}
-				resolve(answer);
+				if (cancelled) {
+					reject(new DOMException("会话已停止", "AbortError"));
+				} else {
+					resolve(answer);
+				}
 			};
 
+			ctx.run.cancelWait = () => finish(null, "已停止", true);
 			div.querySelector(".approve").onclick = () => finish("y", "✅ 已批准");
 			div.querySelector(".reject").onclick = () => finish("n", "❌ 已拒绝");
 		});
@@ -1097,29 +1227,66 @@
 		while (true) {
 			const interruptInfo = await fn(ctx);
 			if (!interruptInfo) break;
-			const answer = await waitForInterruptApproval(interruptInfo);
+			const answer = await waitForInterruptApproval(interruptInfo, ctx);
 			fn = (c) => resumeFn(interruptInfo, answer, c);
 		}
 	}
 
-	/** 把本轮产生的 agent 内容 + tool 消息一次性写入会话 */
-	function persistTurn(agentDiv, ctx) {
-		if (!state.currentSession) return;
+	async function stopRun(run) {
+		if (!run || run.stopRequested) return;
+		run.stopRequested = true;
+		refreshComposerState();
+		run.cancelWait?.();
+
+		try {
+			const response = await fetch(CONFIG.cancelUrl(run.sessionId), {
+				method: "POST",
+			});
+			if (!response.ok) {
+				throw new Error(`HTTP ${response.status}`);
+			}
+		} catch (err) {
+			console.warn("服务端取消请求失败，已关闭本地流", err);
+		} finally {
+			run.abortController?.abort();
+		}
+	}
+
+	function markRunStopped(agentDiv, ctx) {
+		ctx.node = "已停止";
+		const nameEl = agentDiv.querySelector(".node-tag .node-name");
+		if (nameEl) nameEl.textContent = "已停止";
+	}
+
+	/** 把本轮产生的 agent 内容 + tool 消息写入发起请求时所属的会话。 */
+	function persistTurn(agentDiv, ctx, targetSession = state.currentSession) {
+		if (!targetSession) return;
 		const content = agentDiv.querySelector(".content")?.textContent || "";
-		const msgs = state.currentSession.messages;
+		const reasoning =
+			agentDiv.querySelector(".reasoning-content")?.textContent || "";
+		const msgs = targetSession.messages;
 
 		// 先写本轮附加消息（tool / 恢复阶段的 agent），再写主 agent 最终内容
 		ctx.extraMsgs.forEach((m) => msgs.push(m));
-		if (content) {
-			msgs.push({ role: "agent", content, node: ctx.node || "agent" });
+		if (content || reasoning) {
+			msgs.push({
+				role: "agent",
+				content,
+				reasoning,
+				node: ctx.node || "agent",
+			});
 		}
-		SessionStore.update(state.currentSession);
+		SessionStore.update(targetSession);
 		renderSessionList();
 	}
 
 	async function sendMessage() {
-		if (state.isStreaming) {
-			state.abortController?.abort();
+		const sessionSnapshot = state.currentSession;
+		if (!sessionSnapshot) return;
+
+		const existingRun = state.runs.get(sessionSnapshot.id);
+		if (existingRun) {
+			await stopRun(existingRun);
 			return;
 		}
 
@@ -1127,24 +1294,37 @@
 		if (!message) return;
 
 		dom.userInput.value = "";
-		dom.userInput.style.height = "auto";
+		resizeUserInput();
 
 		// 记录用户消息
 		addMessage("user", message);
 
-		// 快照当前会话，避免流式期间切换/新建导致写错会话
-		const sessionSnapshot = state.currentSession;
+		const turnContainer = document.createElement("div");
+		turnContainer.className = "stream-turn";
+		dom.chatContainer.appendChild(turnContainer);
 
-		const { div: agentDiv, cursor } = createAgentBubble();
+		const { div: agentDiv, cursor } = createAgentBubble(turnContainer);
+		const run = {
+			sessionId: sessionSnapshot.id,
+			session: sessionSnapshot,
+			container: turnContainer,
+			abortController: null,
+			cancelWait: null,
+			stopRequested: false,
+		};
 		const ctx = {
 			node: null,
 			extraMsgs: [],
 			toolBubbles: {},
 			toolGroup: null,
+			container: turnContainer,
+			session: sessionSnapshot,
+			run,
 			turnId: "turn-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
 		};
+		state.runs.set(sessionSnapshot.id, run);
 
-		setStreaming(true);
+		refreshComposerState();
 
 		try {
 			await runStreamAndHandleInterrupts(
@@ -1153,34 +1333,34 @@
 				ctx
 			);
 		} catch (err) {
-			if (err.name !== "AbortError") {
+			if (!run.stopRequested && err.name !== "AbortError") {
 				appendToMessage(agentDiv, `\n[错误] ${err.message}`);
 			}
 		} finally {
 			cursor.remove();
+			if (run.stopRequested) markRunStopped(agentDiv, ctx);
 			// 会话结束：移除节点标签旁的 loading 转圈
 			setNodeLoading(agentDiv, false);
+			finalizeReasoning(agentDiv);
 			// 兜底收尾：把本轮残留的未完成工具项标记为完成
 			finalizeToolGroup(ctx);
-			// 仅当会话未被切换时才写回，防止串会话
-			if (state.currentSession === sessionSnapshot) {
-				persistTurn(agentDiv, ctx);
-			}
+			// 始终写回请求发起时的会话；切换/新建会话不会再丢失旧回复。
+			persistTurn(agentDiv, ctx, sessionSnapshot);
 			// 流式结束后将 agent 气泡按 Markdown 重新渲染
 			renderAgentMarkdown(agentDiv);
-			setStreaming(false);
+			if (state.runs.get(sessionSnapshot.id) === run) {
+				state.runs.delete(sessionSnapshot.id);
+			}
+			refreshComposerState();
 		}
 	}
 
 	function clearChat() {
-		if (state.isStreaming) {
-			state.abortController?.abort();
-		}
 		const s = SessionStore.create();
 		state.currentSession = s;
-		state.threadId = s.id;
 		dom.chatContainer.innerHTML = "";
 		renderSessionList();
+		refreshComposerState();
 	}
 
 	// ==================== 事件绑定 ====================
@@ -1191,11 +1371,7 @@
 		}
 	});
 
-	dom.userInput.addEventListener("input", () => {
-		dom.userInput.style.height = "auto";
-		dom.userInput.style.height =
-			Math.min(dom.userInput.scrollHeight, 120) + "px";
-	});
+	dom.userInput.addEventListener("input", resizeUserInput);
 
 	dom.sendBtn.addEventListener("click", sendMessage);
 
@@ -1209,13 +1385,13 @@
 
 	// ==================== 初始化 ====================
 	(function init() {
+		resizeUserInput();
 		const list = SessionStore.loadAll();
 		if (list.length > 0) {
 			switchSession(list[0].id);
 		} else {
 			const s = SessionStore.create();
 			state.currentSession = s;
-			state.threadId = s.id;
 			renderSessionList();
 		}
 	})();

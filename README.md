@@ -8,10 +8,13 @@
 
 - **SSE** 流式通信
 - 流式输出（token 逐字渲染 + 光标动画）
+- Reasoning 流式展示（生成时展开、正文开始后自动折叠、支持历史重放）
 - **Markdown 渲染**（标题、粗体/斜体、代码块、表格、列表、引用、链接等）
 - 工具调用展示（`tool_start` / `tool_end`，**可折叠气泡，默认折叠**）
 - 工具调用审批（interrupt → 批准/拒绝 → 自动恢复）
 - 多会话管理，本地持久化（localStorage，最多 15 个会话 / 每会话 200 条消息）
+- 支持多会话并发执行；切换会话不影响后台流，停止操作仅作用于当前会话
+- 会话执行期间发送按钮切换为停止按钮，点击后调用后端取消接口并关闭当前 SSE 流
 - **会话重命名 / 删除**（悬停会话项显示操作按钮）
 - 历史消息完整重放（含 node 标签、tool 消息、审批记录）
 
@@ -39,11 +42,13 @@ your-agent-ui/
 |---|---|---|
 | SSE | `POST /chat/invoke_stream` | 首次发送，`text/event-stream` |
 | SSE | `POST /chat/resume_stream` | 审批后恢复 |
+| JSON | `POST /chat/{thread_id}/cancel` | 取消指定会话当前正在执行的任务 |
 
 SSE 事件格式：
 
 ```json
 { "type": "token", "content": "..." }
+{ "type": "reasoning", "content": "..." }
 { "type": "node", "name": "..." }
 { "type": "tool_start", "name": "...", "input": {} }
 { "type": "tool_end", "name": "...", "output": "..." }

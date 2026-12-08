@@ -195,6 +195,9 @@ body {
 	gap: 16px;
 }
 
+/* 流式轮次使用独立容器绑定所属会话，同时保持子消息参与主 flex 布局。 */
+.stream-turn { display: contents; }
+
 .message {
 	max-width: 80%;
 	padding: 10px 14px;
@@ -228,6 +231,47 @@ body {
 	padding: 1px 6px;
 	border-radius: 4px;
 	margin-bottom: 8px;
+}
+
+/* ==================== Reasoning（可折叠） ==================== */
+.message.agent .reasoning {
+	margin: 0 0 10px;
+	border-left: 2px solid var(--border);
+	color: var(--text-muted);
+}
+.message.agent .reasoning summary {
+	display: flex;
+	align-items: center;
+	gap: 8px;
+	padding: 3px 8px;
+	cursor: pointer;
+	user-select: none;
+	font-size: 12px;
+	list-style: none;
+}
+.message.agent .reasoning summary::-webkit-details-marker { display: none; }
+.message.agent .reasoning summary::before {
+	content: "›";
+	color: var(--text-subtle);
+	font-size: 16px;
+	line-height: 1;
+	transition: transform 0.15s ease;
+}
+.message.agent .reasoning[open] summary::before { transform: rotate(90deg); }
+.message.agent .reasoning-title { font-weight: 600; }
+.message.agent .reasoning-status {
+	color: var(--text-subtle);
+	font-size: 11px;
+}
+.message.agent .reasoning:not(.done) .reasoning-status { color: var(--primary); }
+.message.agent .reasoning-content {
+	padding: 6px 10px 8px 24px;
+	max-height: 240px;
+	overflow: auto;
+	font-size: 12px;
+	line-height: 1.6;
+	white-space: pre-wrap;
+	word-break: break-word;
 }
 
 /* 节点标签旁的 loading 转圈（会话进行中显示） */
@@ -621,33 +665,63 @@ body {
 
 /* ==================== 输入区 ==================== */
 .input-area {
-	background: var(--surface);
+	background: var(--canvas);
 	padding: 12px var(--chat-gutter);
-	border-top: 1px solid var(--border);
-	display: flex;
-	gap: 10px;
 	flex-shrink: 0;
 }
-.input-area textarea {
-	flex: 1;
-	padding: 10px 12px;
-	border: 1px solid var(--border);
+.input-area .composer {
+	width: 100%;
 	background: var(--surface-raised);
-	color: var(--text);
+	border: 1px solid var(--border);
 	border-radius: 8px;
-	resize: none;
-	font-size: 14px;
-	font-family: inherit;
-	outline: none;
-	max-height: 120px;
+	overflow: hidden;
 }
-.input-area textarea::placeholder { color: var(--text-subtle); }
-.input-area textarea:focus {
+.input-area .composer:focus-within {
 	border-color: var(--primary);
 	box-shadow: 0 0 0 3px rgba(62, 113, 106, 0.1);
 }
+.input-area textarea {
+	display: block;
+	width: 100%;
+	padding: 10px 12px;
+	border: none;
+	background: transparent;
+	color: var(--text);
+	border-radius: inherit;
+	resize: none;
+	font-size: 14px;
+	line-height: 20px;
+	font-family: inherit;
+	outline: none;
+	min-height: 80px;
+	max-height: 180px;
+	overflow-y: hidden;
+	scrollbar-width: thin;
+	scrollbar-color: var(--border) transparent;
+}
+.input-area textarea::-webkit-scrollbar { width: 8px; }
+.input-area textarea::-webkit-scrollbar-track {
+	background: transparent;
+	border: none;
+	box-shadow: none;
+}
+.input-area textarea::-webkit-scrollbar-thumb {
+	background: var(--border);
+	border: none;
+	border-radius: 4px;
+}
+.input-area textarea::-webkit-scrollbar-corner { background: transparent; }
+.input-area textarea::placeholder { color: var(--text-subtle); }
+.input-area textarea:focus {
+	outline: none;
+}
+.input-area .composer-actions {
+	display: flex;
+	justify-content: flex-end;
+	padding: 0 16px 8px;
+}
 .input-area button {
-	padding: 0 20px;
+	padding: 0 12px;
 	background: var(--primary);
 	color: var(--primary-on);
 	border: none;
@@ -655,7 +729,8 @@ body {
 	cursor: pointer;
 	font-size: 14px;
 	font-weight: 500;
-	min-width: 72px;
+	height: 32px;
+	min-width: 64px;
 }
 .input-area button:hover { background: var(--primary-hover); }
 .input-area button:disabled {
@@ -665,3 +740,8 @@ body {
 }
 .input-area button.stop { background: var(--danger); }
 .input-area button.stop:hover { background: var(--danger-strong); }
+.input-area button.stop:disabled {
+	background: var(--danger);
+	color: var(--primary-on);
+	opacity: 0.72;
+}
