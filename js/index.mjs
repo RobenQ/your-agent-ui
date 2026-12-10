@@ -95,6 +95,7 @@ import { render as renderMarkdown } from "./markdown.mjs";
 				id: "session-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
 				title: "新会话",
 				messages: [],
+				workspaceRoot: null,
 				updatedAt: Date.now(),
 			};
 			let list = this.loadAll();
@@ -143,6 +144,15 @@ import { render as renderMarkdown } from "./markdown.mjs";
 			this.saveAll(list);
 			return true;
 		},
+
+		setWorkspace(sessionId, workspaceRoot) {
+			const list = this.loadAll();
+			const target = list.find((s) => s.id === sessionId);
+			if (!target) return false;
+			target.workspaceRoot = workspaceRoot || null;
+			this.saveAll(list);
+			return true;
+		},
 	};
 
 	// ==================== 3. 运行时状态 ====================
@@ -159,14 +169,14 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		sendBtn: document.getElementById("sendBtn"),
 		sessionListEl: document.getElementById("sessionList"),
 		chatPage: document.getElementById("chatPage"),
+		selectWorkspaceBtn: document.getElementById("selectWorkspaceBtn"),
 		settingsPage: document.getElementById("settingsPage"),
 		settingsBtn: document.getElementById("settingsBtn"),
 		settingsForm: document.getElementById("settingsForm"),
 		settingsFeedback: document.getElementById("settingsFeedback"),
 		mcpRootInput: document.getElementById("mcpRootInput"),
 		uiPortInput: document.getElementById("uiPortInput"),
-		mcpPortInput: document.getElementById("mcpPortInput"),
-		mcpReadOnlyInput: document.getElementById("mcpReadOnlyInput"),
+		modifyWorkspaceFilesInput: document.getElementById("modifyWorkspaceFilesInput"),
 		selectMcpRootBtn: document.getElementById("selectMcpRootBtn"),
 		reloadSettingsBtn: document.getElementById("reloadSettingsBtn"),
 		saveRestartBtn: document.getElementById("saveRestartBtn"),
@@ -200,8 +210,7 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		[
 			dom.mcpRootInput,
 			dom.uiPortInput,
-			dom.mcpPortInput,
-			dom.mcpReadOnlyInput,
+			dom.modifyWorkspaceFilesInput,
 			dom.selectMcpRootBtn,
 			dom.reloadSettingsBtn,
 			dom.saveRestartBtn,
@@ -225,11 +234,110 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		return payload;
 	}
 
+	async function parseLocalResponse(response) {
+		let payload = {};
+		try {
+			payload = await response.json();
+		} catch {
+			// Keep the HTTP status as the fallback error.
+		}
+		if (!response.ok) {
+			throw new Error(payload.error || `请求失败（HTTP ${response.status}）`);
+		}
+		return payload;
+	}
+
+	function setWorkspaceStatus(workspaceRoot, error = false) {
+		const fullText = workspaceRoot || "未设置工作目录";
+		dom.selectWorkspaceBtn.title = fullText;
+		dom.selectWorkspaceBtn.setAttribute(
+			"aria-label",
+			error ? fullText : `工作目录：${fullText}`
+		);
+		dom.selectWorkspaceBtn.classList.toggle("error", error);
+	}
+
+	async function ensureSessionWorkspace(session, workspaceRoot) {
+		if (!session) throw new Error("会话不存在");
+		const body = { sessionId: session.id };
+		if (workspaceRoot) body.workspaceRoot = workspaceRoot;
+
+		const response = await fetch("/local-workspace", {
+			method: "PUT",
+			headers: {
+				Accept: "application/json",
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify(body),
+		});
+		const payload = await parseLocalResponse(response);
+		const resolvedRoot = payload.workspace?.workspaceRoot || null;
+		session.workspaceRoot = resolvedRoot;
+		SessionStore.setWorkspace(session.id, resolvedRoot);
+		if (state.currentSession?.id === session.id) {
+			state.currentSession.workspaceRoot = resolvedRoot;
+			setWorkspaceStatus(resolvedRoot);
+		}
+		return payload.workspace;
+	}
+
+	async function refreshSessionWorkspace(session) {
+		if (!session) return;
+		dom.selectWorkspaceBtn.disabled = true;
+		if (state.currentSession?.id === session.id) {
+			setWorkspaceStatus("正在准备工作目录…");
+		}
+		try {
+			await ensureSessionWorkspace(session);
+		} catch (error) {
+			if (state.currentSession?.id === session.id) {
+				setWorkspaceStatus(`工作目录不可用：${error.message}`, true);
+			}
+		} finally {
+			if (state.currentSession?.id === session.id) {
+				dom.selectWorkspaceBtn.disabled = false;
+			}
+		}
+	}
+
+	async function selectSessionWorkspace() {
+		const session = state.currentSession;
+		if (!session) return;
+
+		let selected = null;
+		try {
+			if (typeof desktopBridge?.selectDirectory === "function") {
+				selected = await desktopBridge.selectDirectory();
+			} else {
+				const response = await fetch("/local-directory-picker", {
+					method: "POST",
+					headers: {
+						Accept: "application/json",
+						"X-Your-Agent-UI": "1",
+					},
+				});
+				selected = (await parseLocalResponse(response)).directory;
+			}
+			if (!selected) return;
+
+			dom.selectWorkspaceBtn.disabled = true;
+			setWorkspaceStatus("正在切换工作目录…");
+			await ensureSessionWorkspace(session, selected);
+		} catch (error) {
+			if (state.currentSession?.id === session.id) {
+				setWorkspaceStatus(`切换失败：${error.message}`, true);
+			}
+		} finally {
+			if (state.currentSession?.id === session.id) {
+				dom.selectWorkspaceBtn.disabled = false;
+			}
+		}
+	}
+
 	function applySettingsToForm(settings) {
 		dom.mcpRootInput.value = settings.mcpRoot || "";
 		dom.uiPortInput.value = settings.uiPort || "";
-		dom.mcpPortInput.value = settings.mcpPort || "";
-		dom.mcpReadOnlyInput.checked = settings.mcpReadOnly === true;
+		dom.modifyWorkspaceFilesInput.checked = settings.mcpReadOnly === false;
 	}
 
 	async function loadSettingsForm() {
@@ -265,14 +373,8 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		const settings = {
 			mcpRoot: dom.mcpRootInput.value.trim(),
 			uiPort: Number(dom.uiPortInput.value),
-			mcpPort: Number(dom.mcpPortInput.value),
-			mcpReadOnly: dom.mcpReadOnlyInput.checked,
+			mcpReadOnly: !dom.modifyWorkspaceFilesInput.checked,
 		};
-		if (settings.uiPort === settings.mcpPort) {
-			setSettingsFeedback("UI_PORT 和 MCP_PORT 不能相同。", "error");
-			dom.mcpPortInput.focus();
-			return null;
-		}
 		return settings;
 	}
 
@@ -871,7 +973,7 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		delBtn.textContent = "🗑️";
 		delBtn.addEventListener("click", (e) => {
 			e.stopPropagation();
-			deleteSession(s.id);
+			void deleteSession(s.id);
 		});
 
 		actions.appendChild(renameBtn);
@@ -943,7 +1045,7 @@ import { render as renderMarkdown } from "./markdown.mjs";
 	}
 
 	/** 删除会话（带二次确认） */
-	function deleteSession(sessionId) {
+	async function deleteSession(sessionId) {
 		if (state.runs.has(sessionId)) {
 			alert("该会话正在生成回复，请先停止后再删除");
 			return;
@@ -953,6 +1055,17 @@ import { render as renderMarkdown } from "./markdown.mjs";
 
 		const name = session.title || "新会话";
 		if (!confirm(`确定删除会话「${name}」吗？此操作不可恢复。`)) return;
+
+		try {
+			const response = await fetch(
+				`/local-workspace?session_id=${encodeURIComponent(sessionId)}`,
+				{ method: "DELETE", headers: { Accept: "application/json" } }
+			);
+			await parseLocalResponse(response);
+		} catch (error) {
+			alert(`无法释放会话工作目录：${error.message}`);
+			return;
+		}
 
 		const wasCurrent = state.currentSession?.id === sessionId;
 		const list = SessionStore.remove(sessionId);
@@ -967,6 +1080,7 @@ import { render as renderMarkdown } from "./markdown.mjs";
 				state.currentSession = s;
 				dom.chatContainer.innerHTML = "";
 				renderSessionList();
+				void refreshSessionWorkspace(s);
 			}
 		} else {
 			renderSessionList();
@@ -984,6 +1098,8 @@ import { render as renderMarkdown } from "./markdown.mjs";
 
 		showChatView({ renderList: false });
 		state.currentSession = session;
+		setWorkspaceStatus(session.workspaceRoot || "正在准备工作目录…");
+		void refreshSessionWorkspace(session);
 
 		dom.chatContainer.innerHTML = "";
 
@@ -1265,7 +1381,11 @@ import { render as renderMarkdown } from "./markdown.mjs";
 	async function sendBySSE(message, agentDiv, ctx) {
 		return consumeSSE(
 			CONFIG.sseUrl,
-			{ message, thread_id: ctx.session.id },
+			{
+				message,
+				thread_id: ctx.session.id,
+				tools: ctx.tools,
+			},
 			agentDiv,
 			ctx
 		);
@@ -1283,7 +1403,11 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		const { div, cursor } = createAgentBubble(ctx.container);
 		beginTurn(ctx);
 		try {
-			const body = { thread_id: ctx.session.id, resume: answer };
+			const body = {
+				thread_id: ctx.session.id,
+				resume: answer,
+				tools: ctx.tools,
+			};
 			if (interruptInfo?.id) body.interrupt_id = interruptInfo.id;
 			return await consumeSSE(CONFIG.sseResumeUrl, body, div, ctx);
 		} finally {
@@ -1430,19 +1554,49 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		renderSessionList();
 	}
 
-	async function logMcpTools() {
-		try {
-			const response = await fetch("/local-mcp/tools", {
-				headers: { Accept: "application/json" },
-			});
-			if (!response.ok) {
-				throw new Error(`HTTP ${response.status}`);
-			}
-			const { tools = [] } = await response.json();
-			console.log(`[agent-ui] MCP tools (${tools.length}):`, tools);
-		} catch (error) {
-			console.warn("[agent-ui] 获取 MCP tools 失败:", error);
-		}
+	function toAgentTool(tool) {
+		if (!tool || typeof tool.name !== "string" || !tool.name) return null;
+		return {
+			type: "function",
+			function: {
+				name: tool.name,
+				description: typeof tool.description === "string" ? tool.description : "",
+				parameters:
+					tool.inputSchema &&
+					typeof tool.inputSchema === "object" &&
+					!Array.isArray(tool.inputSchema)
+						? tool.inputSchema
+						: { type: "object", properties: {} },
+			},
+		};
+	}
+
+	async function loadAgentTools(session) {
+		const query = new URLSearchParams({ session_id: session.id });
+		const response = await fetch(`/local-mcp/tools?${query}`, {
+			headers: { Accept: "application/json" },
+		});
+		const payload = await parseLocalResponse(response);
+		const tools = Array.isArray(payload.tools)
+			? payload.tools.map(toAgentTool).filter(Boolean)
+			: [];
+		console.log(
+			`[agent-ui] Agent tools (${tools.length}) for ${session.id} at ${payload.workspace?.workspaceRoot}:`,
+			tools
+		);
+		return tools;
+	}
+
+	async function callLocalMcpTool(sessionId, name, args = {}) {
+		const response = await fetch("/local-mcp/call", {
+			method: "POST",
+			headers: {
+				Accept: "application/json",
+				"Content-Type": "application/json",
+			},
+			body: JSON.stringify({ sessionId, name, arguments: args }),
+		});
+		return (await parseLocalResponse(response)).result;
 	}
 
 	async function sendMessage() {
@@ -1458,7 +1612,22 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		const message = dom.userInput.value.trim();
 		if (!message) return;
 
-		void logMcpTools();
+		try {
+			await ensureSessionWorkspace(sessionSnapshot);
+		} catch (error) {
+			setWorkspaceStatus(`工作目录不可用：${error.message}`, true);
+			alert(`当前会话无法使用本地工作目录：${error.message}`);
+			return;
+		}
+		if (state.currentSession?.id !== sessionSnapshot.id) return;
+		let tools;
+		try {
+			tools = await loadAgentTools(sessionSnapshot);
+		} catch (error) {
+			alert(`当前会话无法加载本地工具：${error.message}`);
+			return;
+		}
+		if (state.currentSession?.id !== sessionSnapshot.id) return;
 
 		dom.userInput.value = "";
 		resizeUserInput();
@@ -1487,6 +1656,7 @@ import { render as renderMarkdown } from "./markdown.mjs";
 			container: turnContainer,
 			session: sessionSnapshot,
 			run,
+			tools,
 			turnId: "turn-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
 		};
 		state.runs.set(sessionSnapshot.id, run);
@@ -1529,6 +1699,7 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		dom.chatContainer.innerHTML = "";
 		renderSessionList();
 		refreshComposerState();
+		void refreshSessionWorkspace(s);
 	}
 
 	// ==================== 事件绑定 ====================
@@ -1542,6 +1713,9 @@ import { render as renderMarkdown } from "./markdown.mjs";
 	dom.userInput.addEventListener("input", resizeUserInput);
 
 	dom.sendBtn.addEventListener("click", sendMessage);
+	dom.selectWorkspaceBtn.addEventListener("click", () => {
+		void selectSessionWorkspace();
+	});
 
 	// 新建会话
 	const newSessionBtn = document.getElementById("newSessionBtn");
@@ -1575,6 +1749,7 @@ import { render as renderMarkdown } from "./markdown.mjs";
 	// 暴露给控制台调试使用
 	window.clearChat = clearChat;
 	window.sendMessage = sendMessage;
+	window.callLocalMcpTool = callLocalMcpTool;
 
 	// ==================== 初始化 ====================
 	(function init() {
@@ -1586,6 +1761,7 @@ import { render as renderMarkdown } from "./markdown.mjs";
 			const s = SessionStore.create();
 			state.currentSession = s;
 			renderSessionList();
+			void refreshSessionWorkspace(s);
 		}
 	})();
 })();

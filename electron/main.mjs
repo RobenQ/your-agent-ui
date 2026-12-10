@@ -4,7 +4,6 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain } from "electron";
 import {
-  DEFAULT_MCP_PORT,
   DEFAULT_MCP_READ_ONLY,
   DEFAULT_UI_PORT,
   loadSettings,
@@ -62,7 +61,6 @@ const settingsFile = process.env.YOUR_AGENT_SETTINGS_FILE ||
 const savedSettings = loadSettings(settingsFile, {
   mcpRoot: defaultMcpRoot,
   uiPort: DEFAULT_UI_PORT,
-  mcpPort: DEFAULT_MCP_PORT,
   mcpReadOnly: DEFAULT_MCP_READ_ONLY
 });
 const mcpRoot = resolveDirectoryPath(process.env.MCP_ROOT || savedSettings.mcpRoot);
@@ -70,7 +68,6 @@ if (isPackaged && mcpRoot === defaultMcpRoot) {
   mkdirSync(defaultMcpRoot, { recursive: true });
 }
 const uiPort = parsePort(process.env.UI_PORT, savedSettings.uiPort, "UI_PORT");
-const mcpPort = parsePort(process.env.MCP_PORT, savedSettings.mcpPort, "MCP_PORT");
 const mcpReadOnly = parseBoolean(
   process.env.MCP_READ_ONLY,
   savedSettings.mcpReadOnly
@@ -94,7 +91,7 @@ async function waitForUi() {
     }
 
     try {
-      const response = await fetch(`${uiUrl}/local-mcp/tools`);
+      const response = await fetch(`${uiUrl}/local-health`);
       if (response.ok) return;
       lastError = new Error(`UI readiness check returned HTTP ${response.status}`);
     } catch (error) {
@@ -115,7 +112,6 @@ function startLocalService() {
       ELECTRON_RUN_AS_NODE: "1",
       MCP_ROOT: mcpRoot,
       MCP_SERVER_ENTRY: mcpServerEntry,
-      MCP_PORT: String(mcpPort),
       MCP_READ_ONLY: String(mcpReadOnly),
       UI_PORT: String(uiPort),
       YOUR_AGENT_SETTINGS_FILE: settingsFile

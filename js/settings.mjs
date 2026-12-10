@@ -10,7 +10,6 @@ import os from "node:os";
 import path from "node:path";
 
 export const DEFAULT_UI_PORT = 4173;
-export const DEFAULT_MCP_PORT = 8765;
 export const DEFAULT_MCP_READ_ONLY = true;
 
 export function parsePort(value, fallback, name) {
@@ -55,13 +54,11 @@ export function loadSettings(filePath, defaults) {
       ? resolveDirectoryPath(saved.mcpRoot)
       : defaults.mcpRoot,
     uiPort: defaults.uiPort,
-    mcpPort: defaults.mcpPort,
     mcpReadOnly: defaults.mcpReadOnly
   };
 
   try {
     settings.uiPort = parsePort(saved.uiPort, defaults.uiPort, "UI_PORT");
-    settings.mcpPort = parsePort(saved.mcpPort, defaults.mcpPort, "MCP_PORT");
     settings.mcpReadOnly = parseBoolean(
       saved.mcpReadOnly,
       defaults.mcpReadOnly
@@ -70,10 +67,6 @@ export function loadSettings(filePath, defaults) {
     console.warn(`[settings] Ignoring invalid values: ${error.message}`);
   }
 
-  if (settings.uiPort === settings.mcpPort) {
-    settings.uiPort = defaults.uiPort;
-    settings.mcpPort = defaults.mcpPort;
-  }
   return settings;
 }
 
@@ -82,8 +75,8 @@ export function validateSettings(input) {
     throw new Error("Settings must be an object");
   }
 
-  if (input.uiPort === undefined || input.mcpPort === undefined) {
-    throw new Error("UI_PORT and MCP_PORT are required");
+  if (input.uiPort === undefined) {
+    throw new Error("UI_PORT is required");
   }
   if (typeof input.mcpReadOnly !== "boolean") {
     throw new Error("MCP_READ_ONLY must be a boolean");
@@ -92,13 +85,8 @@ export function validateSettings(input) {
   const settings = {
     mcpRoot: resolveDirectoryPath(input.mcpRoot),
     uiPort: parsePort(input.uiPort, undefined, "UI_PORT"),
-    mcpPort: parsePort(input.mcpPort, undefined, "MCP_PORT"),
     mcpReadOnly: input.mcpReadOnly
   };
-
-  if (settings.uiPort === settings.mcpPort) {
-    throw new Error("UI_PORT and MCP_PORT must be different");
-  }
 
   let directoryStat;
   try {

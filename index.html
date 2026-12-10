@@ -35,6 +35,12 @@
 		<div class="composer">
 			<textarea id="userInput" rows="3" placeholder="输入消息，Enter 发送，Shift+Enter 换行" aria-label="消息输入框"></textarea>
 			<div class="composer-actions">
+				<div class="workspace-control">
+					<button class="workspace-button" id="selectWorkspaceBtn" type="button" title="更改当前会话的工作目录">
+						<span aria-hidden="true">📁</span>
+						<span>工作目录</span>
+					</button>
+				</div>
 				<button id="sendBtn" aria-label="发送消息">发送</button>
 			</div>
 		</div>
@@ -59,12 +65,19 @@
 
 			<div class="setting-row">
 				<div class="setting-copy">
-					<label for="mcpRootInput">MCP_ROOT</label>
-					<p>Filesystem MCP 可以访问的本地根目录。</p>
+					<label for="mcpRootInput">默认工作空间</label>
+					<p>新建会话默认使用的本地工作目录，可由多个会话共享。</p>
 				</div>
-				<div class="path-control">
-					<input id="mcpRootInput" name="mcpRoot" type="text" autocomplete="off" required>
-					<button class="secondary-button" id="selectMcpRootBtn" type="button" hidden>选择目录</button>
+				<div class="workspace-setting-control">
+					<div class="path-control">
+						<input id="mcpRootInput" name="mcpRoot" type="text" autocomplete="off" required>
+						<button class="secondary-button" id="selectMcpRootBtn" type="button" hidden>选择目录</button>
+					</div>
+					<label class="toggle-control" title="开启后允许本地工具修改工作空间中的文件">
+						<input id="modifyWorkspaceFilesInput" name="modifyWorkspaceFiles" type="checkbox">
+						<span class="toggle-track" aria-hidden="true"></span>
+						<span class="toggle-label">修改项目空间文件</span>
+					</label>
 				</div>
 			</div>
 
@@ -74,26 +87,6 @@
 					<p>本地页面服务监听端口。</p>
 				</div>
 				<input class="port-input" id="uiPortInput" name="uiPort" type="number" min="1" max="65535" step="1" required>
-			</div>
-
-			<div class="setting-row">
-				<div class="setting-copy">
-					<label for="mcpPortInput">MCP_PORT</label>
-					<p>Filesystem MCP Streamable HTTP 端口。</p>
-				</div>
-				<input class="port-input" id="mcpPortInput" name="mcpPort" type="number" min="1" max="65535" step="1" required>
-			</div>
-
-			<div class="setting-row">
-				<div class="setting-copy">
-					<label for="mcpReadOnlyInput">MCP_READ_ONLY</label>
-					<p>开启后仅提供不会修改文件系统的工具。</p>
-				</div>
-				<label class="toggle-control">
-					<input id="mcpReadOnlyInput" name="mcpReadOnly" type="checkbox">
-					<span class="toggle-track" aria-hidden="true"></span>
-					<span class="toggle-label">只读模式</span>
-				</label>
 			</div>
 
 			<div class="settings-feedback" id="settingsFeedback" role="status" aria-live="polite"></div>

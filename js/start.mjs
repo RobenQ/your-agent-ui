@@ -1,12 +1,10 @@
-import { createReadStream } from "node:fs";
+import { createReadStream, mkdirSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { createServer } from "node:http";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { FilesystemMcpClient } from "./filesystem-mcp-client.mjs";
 import {
-  DEFAULT_MCP_PORT,
   DEFAULT_MCP_READ_ONLY,
   DEFAULT_UI_PORT,
   loadSettings,
@@ -16,6 +14,7 @@ import {
   saveSettings,
   validateSettings
 } from "./settings.mjs";
+import { WorkspaceManager } from "./workspace-manager.mjs";
 
 const projectRoot = path.resolve(
   path.dirname(fileURLToPath(import.meta.url)),
@@ -26,13 +25,10 @@ const settingsFile = process.env.YOUR_AGENT_SETTINGS_FILE ||
 const savedSettings = loadSettings(settingsFile, {
   mcpRoot: projectRoot,
   uiPort: DEFAULT_UI_PORT,
-  mcpPort: DEFAULT_MCP_PORT,
   mcpReadOnly: DEFAULT_MCP_READ_ONLY
 });
 const uiHost = process.env.UI_HOST || "127.0.0.1";
 const uiPort = parsePort(process.env.UI_PORT, savedSettings.uiPort, "UI_PORT");
-const mcpHost = process.env.MCP_HOST || "127.0.0.1";
-const mcpPort = parsePort(process.env.MCP_PORT, savedSettings.mcpPort, "MCP_PORT");
 const mcpRoot = resolveDirectoryPath(
   process.env.MCP_ROOT || savedSettings.mcpRoot
 );
@@ -40,10 +36,28 @@ const mcpReadOnly = parseBoolean(
   process.env.MCP_READ_ONLY,
   savedSettings.mcpReadOnly
 );
-const mcpClientHost = mcpHost === "0.0.0.0" || mcpHost === "::"
-  ? "127.0.0.1"
-  : mcpHost;
-const mcpClientUrl = `http://${formatUrlHost(mcpClientHost)}:${mcpPort}/mcp`;
+const mcpServerEntry = path.resolve(
+  process.env.MCP_SERVER_ENTRY ||
+    path.join(
+      projectRoot,
+      "node_modules",
+      "@modelcontextprotocol",
+      "server-filesystem",
+      "dist",
+      "index.js"
+    )
+);
+const workspaceMappingsFile = process.env.YOUR_AGENT_WORKSPACES_FILE ||
+  path.join(path.dirname(settingsFile), "workspaces.json");
+
+mkdirSync(mcpRoot, { recursive: true });
+
+const workspaceManager = new WorkspaceManager({
+  baseRoot: mcpRoot,
+  mappingsFile: workspaceMappingsFile,
+  serverEntry: mcpServerEntry,
+  readOnly: mcpReadOnly
+});
 
 const mimeTypes = new Map([
   [".css", "text/css; charset=utf-8"],
@@ -58,14 +72,6 @@ const mimeTypes = new Map([
   [".svg", "image/svg+xml"],
   [".webp", "image/webp"]
 ]);
-
-function formatUrlHost(host) {
-  return host.includes(":") && !host.startsWith("[") ? `[${host}]` : host;
-}
-
-function delay(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
 
 function resolveRequestPath(url) {
   const pathname = decodeURIComponent(new URL(url, "http://localhost").pathname);
@@ -103,19 +109,94 @@ async function readJsonBody(request) {
   return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
 }
 
-const uiServer = createServer(async (request, response) => {
-  const requestUrl = new URL(request.url || "/", "http://localhost");
+function runDirectoryPicker(command, args, cancelCodes = []) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(command, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true
+    });
+    const stdout = [];
+    const stderr = [];
+
+    child.stdout.on("data", (chunk) => stdout.push(chunk));
+    child.stderr.on("data", (chunk) => stderr.push(chunk));
+    child.once("error", reject);
+    child.once("close", (code) => {
+      if (code === 0) {
+        resolve(Buffer.concat(stdout).toString("utf8").trim() || null);
+        return;
+      }
+      if (cancelCodes.includes(code)) {
+        resolve(null);
+        return;
+      }
+      const message = Buffer.concat(stderr).toString("utf8").trim();
+      reject(new Error(message || `Directory picker exited with code ${code}`));
+    });
+  });
+}
+
+async function selectNativeDirectory() {
+  if (process.platform === "darwin") {
+    return runDirectoryPicker(
+      "osascript",
+      [
+        "-e",
+        'set selectedFolder to choose folder with prompt "选择当前会话的工作目录"',
+        "-e",
+        "POSIX path of selectedFolder"
+      ],
+      [1]
+    );
+  }
+
+  if (process.platform === "win32") {
+    const script = [
+      "Add-Type -AssemblyName System.Windows.Forms",
+      "$dialog = New-Object System.Windows.Forms.FolderBrowserDialog",
+      "$dialog.Description = '选择当前会话的工作目录'",
+      "$dialog.ShowNewFolderButton = $true",
+      "if ($dialog.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) {",
+      "  [Console]::OutputEncoding = [System.Text.Encoding]::UTF8",
+      "  Write-Output $dialog.SelectedPath",
+      "}"
+    ].join("\n");
+    return runDirectoryPicker(
+      "powershell.exe",
+      ["-NoProfile", "-STA", "-Command", script]
+    );
+  }
+
+  return runDirectoryPicker(
+    "zenity",
+    ["--file-selection", "--directory", "--title=选择当前会话的工作目录"],
+    [1]
+  );
+}
+
+function requireLocalRequest(request, response) {
+  if (isLoopbackAddress(request.socket.remoteAddress)) return true;
+  sendJson(response, 403, { error: "Local access only" });
+  return false;
+}
+
+async function handleLocalApi(request, response, requestUrl) {
+  if (!requireLocalRequest(request, response)) return true;
+
+  if (requestUrl.pathname === "/local-health") {
+    if (request.method !== "GET") {
+      response.writeHead(405, { Allow: "GET" });
+      response.end();
+      return true;
+    }
+    sendJson(response, 200, { ready: true });
+    return true;
+  }
 
   if (requestUrl.pathname === "/local-settings") {
-    if (!isLoopbackAddress(request.socket.remoteAddress)) {
-      sendJson(response, 403, { error: "Local access only" });
-      return;
-    }
-
     const activeSettings = {
       mcpRoot,
       uiPort,
-      mcpPort,
       mcpReadOnly
     };
 
@@ -124,7 +205,7 @@ const uiServer = createServer(async (request, response) => {
         settings: loadSettings(settingsFile, activeSettings),
         active: activeSettings
       });
-      return;
+      return true;
     }
 
     if (request.method === "PUT") {
@@ -138,30 +219,113 @@ const uiServer = createServer(async (request, response) => {
       } catch (error) {
         sendJson(response, 400, { error: error.message });
       }
-      return;
+      return true;
     }
 
     response.writeHead(405, { Allow: "GET, PUT" });
     response.end();
-    return;
+    return true;
+  }
+
+  if (requestUrl.pathname === "/local-directory-picker") {
+    if (request.method !== "POST") {
+      response.writeHead(405, { Allow: "POST" });
+      response.end();
+      return true;
+    }
+    if (request.headers["x-your-agent-ui"] !== "1") {
+      sendJson(response, 403, { error: "Invalid local UI request" });
+      return true;
+    }
+    try {
+      const directory = await selectNativeDirectory();
+      sendJson(response, 200, { directory });
+    } catch (error) {
+      sendJson(response, 500, { error: error.message });
+    }
+    return true;
+  }
+
+  if (requestUrl.pathname === "/local-workspace") {
+    try {
+      if (request.method === "GET") {
+        const workspace = workspaceManager.getWorkspace(
+          requestUrl.searchParams.get("session_id")
+        );
+        sendJson(response, 200, { workspace });
+        return true;
+      }
+      if (request.method === "PUT") {
+        const body = await readJsonBody(request);
+        const workspace = await workspaceManager.ensureWorkspace(
+          body.sessionId,
+          body.workspaceRoot
+        );
+        sendJson(response, 200, { workspace });
+        return true;
+      }
+      if (request.method === "DELETE") {
+        const removed = await workspaceManager.removeWorkspace(
+          requestUrl.searchParams.get("session_id")
+        );
+        sendJson(response, 200, { removed });
+        return true;
+      }
+    } catch (error) {
+      sendJson(response, 400, { error: error.message });
+      return true;
+    }
+
+    response.writeHead(405, { Allow: "GET, PUT, DELETE" });
+    response.end();
+    return true;
   }
 
   if (requestUrl.pathname === "/local-mcp/tools") {
     if (request.method !== "GET") {
       response.writeHead(405, { Allow: "GET" });
       response.end();
-      return;
-    }
-    if (!mcpClient) {
-      sendJson(response, 503, { error: "MCP client is not ready" });
-      return;
+      return true;
     }
     try {
-      sendJson(response, 200, { tools: await mcpClient.listTools() });
+      const sessionId = requestUrl.searchParams.get("session_id");
+      const workspace = await workspaceManager.ensureWorkspace(sessionId);
+      const tools = await workspaceManager.listTools(sessionId);
+      sendJson(response, 200, { tools, workspace });
     } catch (error) {
       sendJson(response, 502, { error: error.message });
     }
-    return;
+    return true;
+  }
+
+  if (requestUrl.pathname === "/local-mcp/call") {
+    if (request.method !== "POST") {
+      response.writeHead(405, { Allow: "POST" });
+      response.end();
+      return true;
+    }
+    try {
+      const body = await readJsonBody(request);
+      const result = await workspaceManager.callTool(
+        body.sessionId,
+        body.name,
+        body.arguments || {}
+      );
+      sendJson(response, 200, { result });
+    } catch (error) {
+      sendJson(response, 400, { error: error.message });
+    }
+    return true;
+  }
+
+  return false;
+}
+
+const uiServer = createServer(async (request, response) => {
+  const requestUrl = new URL(request.url || "/", "http://localhost");
+
+  if (requestUrl.pathname.startsWith("/local-")) {
+    if (await handleLocalApi(request, response, requestUrl)) return;
   }
 
   if (request.method !== "GET" && request.method !== "HEAD") {
@@ -206,37 +370,7 @@ const uiServer = createServer(async (request, response) => {
   }
 });
 
-const mcpServerEntry = path.resolve(
-  process.env.MCP_SERVER_ENTRY ||
-    path.join(
-      projectRoot,
-      "node_modules",
-      "@modelcontextprotocol",
-      "server-filesystem",
-      "dist",
-      "index.js"
-    )
-);
-const mcpArgs = [
-  mcpServerEntry,
-  "--transport",
-  "streamable-http"
-];
-if (mcpReadOnly) mcpArgs.push("--read-only");
-mcpArgs.push(mcpRoot);
-
-const mcpProcess = spawn(process.execPath, mcpArgs, {
-  cwd: mcpRoot,
-  env: {
-    ...process.env,
-    HOST: mcpHost,
-    PORT: String(mcpPort)
-  },
-  stdio: "inherit"
-});
-
 let shuttingDown = false;
-let mcpClient = null;
 
 async function shutdown(exitCode = 0) {
   if (shuttingDown) return;
@@ -245,39 +379,8 @@ async function shutdown(exitCode = 0) {
   if (uiServer.listening) {
     await new Promise((resolve) => uiServer.close(resolve));
   }
-  if (mcpClient) {
-    await mcpClient.close().catch((error) => {
-      console.error(`[start] Failed to close MCP client: ${error.message}`);
-    });
-    mcpClient = null;
-  }
-  if (!mcpProcess.killed) mcpProcess.kill("SIGTERM");
+  await workspaceManager.close();
   process.exitCode = exitCode;
-}
-
-async function connectMcpClient() {
-  const attempts = 40;
-  let lastError;
-
-  for (let attempt = 1; attempt <= attempts; attempt += 1) {
-    if (shuttingDown) throw new Error("Startup cancelled");
-
-    const candidate = new FilesystemMcpClient({ url: mcpClientUrl });
-    try {
-      await candidate.connect();
-      const tools = await candidate.listTools();
-      mcpClient = candidate;
-      return tools;
-    } catch (error) {
-      lastError = error;
-      await candidate.close().catch(() => {});
-      if (attempt < attempts) await delay(250);
-    }
-  }
-
-  throw new Error(
-    `Filesystem MCP client could not connect to ${mcpClientUrl}: ${lastError?.message}`
-  );
 }
 
 function listenUi() {
@@ -296,27 +399,12 @@ function listenUi() {
   });
 }
 
-mcpProcess.once("error", async (error) => {
-  console.error(`[start] Failed to launch Filesystem MCP: ${error.message}`);
-  await shutdown(1);
-});
-
-mcpProcess.once("exit", async (code, signal) => {
-  if (shuttingDown) return;
-  console.error(
-    `[start] Filesystem MCP exited unexpectedly (${signal || `code ${code}`})`
-  );
-  await shutdown(code || 1);
-});
-
 async function start() {
-  const tools = await connectMcpClient();
   await listenUi();
   const mode = mcpReadOnly ? "read-only" : "read-write";
   console.log(`[start] UI: http://${uiHost}:${uiPort}`);
-  console.log(`[start] MCP: http://${mcpHost}:${mcpPort}/mcp`);
-  console.log(`[start] MCP root: ${mcpRoot} (${mode})`);
-  console.log(`[start] MCP client connected (${tools.length} tools)`);
+  console.log(`[start] Workspace parent: ${mcpRoot} (${mode})`);
+  console.log("[start] Session MCP processes start on demand");
 }
 
 process.once("SIGINT", () => void shutdown());

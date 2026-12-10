@@ -240,6 +240,37 @@ body {
 	flex-shrink: 0;
 }
 .header .title { font-weight: 600; }
+.workspace-control {
+	display: flex;
+	align-items: center;
+	justify-content: flex-end;
+	min-width: 0;
+	max-width: min(62%, 620px);
+}
+.workspace-button {
+	flex-shrink: 0;
+	display: inline-flex;
+	align-items: center;
+	gap: 6px;
+	min-height: 30px;
+	padding: 5px 9px;
+	border: 1px solid var(--border);
+	border-radius: 6px;
+	background: var(--surface-raised);
+	color: var(--text);
+	font: inherit;
+	font-size: 12px;
+	cursor: pointer;
+}
+.workspace-button:hover { background: var(--surface-muted); }
+.workspace-button.error {
+	border-color: var(--danger-border);
+	color: var(--danger);
+}
+.workspace-button:disabled {
+	cursor: default;
+	opacity: 0.6;
+}
 
 /* ==================== 聊天区域 ==================== */
 .chat-container {
@@ -792,10 +823,17 @@ body {
 }
 .input-area .composer-actions {
 	display: flex;
-	justify-content: flex-end;
+	align-items: center;
+	justify-content: space-between;
+	gap: 12px;
 	padding: 0 16px 8px;
 }
-.input-area button {
+.input-area .workspace-control {
+	flex: 1;
+	justify-content: flex-start;
+	max-width: none;
+}
+.input-area #sendBtn {
 	padding: 0 12px;
 	background: var(--primary);
 	color: var(--primary-on);
@@ -807,15 +845,15 @@ body {
 	height: 32px;
 	min-width: 64px;
 }
-.input-area button:hover { background: var(--primary-hover); }
-.input-area button:disabled {
+.input-area #sendBtn:hover { background: var(--primary-hover); }
+.input-area #sendBtn:disabled {
 	background: var(--border);
 	color: var(--text-subtle);
 	cursor: not-allowed;
 }
-.input-area button.stop { background: var(--danger); }
-.input-area button.stop:hover { background: var(--danger-strong); }
-.input-area button.stop:disabled {
+.input-area #sendBtn.stop { background: var(--danger); }
+.input-area #sendBtn.stop:hover { background: var(--danger-strong); }
+.input-area #sendBtn.stop:disabled {
 	background: var(--danger);
 	color: var(--primary-on);
 	opacity: 0.72;
@@ -913,6 +951,11 @@ body {
 	grid-template-columns: minmax(0, 1fr) auto;
 	gap: 8px;
 	align-items: center;
+}
+.workspace-setting-control {
+	display: grid;
+	gap: 12px;
+	min-width: 0;
 }
 .port-input { max-width: 180px; }
 .toggle-control {

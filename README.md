@@ -17,7 +17,7 @@ npm start
 
 - Electron 桌面窗口
 - Agent UI：`http://127.0.0.1:4173`
-- Filesystem MCP：`http://127.0.0.1:8765/mcp`
+- 按会话按需启动的本地 Filesystem MCP（stdio）
 
 如需仅启动原有 Web 版本：
 
@@ -49,25 +49,19 @@ Filesystem MCP 默认仅允许读取当前项目目录。可通过环境变量�
 # 开启写入权限
 MCP_READ_ONLY=false npm start
 
-# 修改授权目录和端口
-MCP_ROOT=/path/to/workspace MCP_PORT=8765 npm start
-
-# 允许局域网内的 Agent 连接
-MCP_HOST=0.0.0.0 MCP_PORT=8765 npm start
+# 修改默认工作空间
+MCP_ROOT=/path/to/workspace npm start
 ```
-
-将 MCP 暴露到局域网时，应同时使用主机防火墙限制 Agent IP；该服务不要直接暴露到公网。
 
 ## 本地服务设置
 
 点击左侧底部的“设置”进入配置页，可修改：
 
-- `MCP_ROOT`
+- 默认工作空间（底层配置为 `MCP_ROOT`）
+- 修改项目空间文件
 - `UI_PORT`
-- `MCP_PORT`
-- `MCP_READ_ONLY`
 
-配置保存后需要重启应用。Electron 桌面端支持选择目录及“保存并重启”；Web 模式需要手工输入目录并自行重启服务。
+配置保存后需要重启应用。Electron 与 Web 模式均支持通过系统文件夹选择器选择目录；Electron 额外支持“保存并重启”。
 
 配置优先级为：环境变量 > 设置页保存值 > 默认值。开发模式配置保存在 `.electron-data/settings.json`，安装包配置保存在 Electron 用户数据目录。
 
@@ -81,7 +75,7 @@ MCP_HOST=0.0.0.0 MCP_PORT=8765 npm start
 - 工具调用审批（interrupt → 批准/拒绝 → 自动恢复）
 - 多会话管理，本地持久化（localStorage，最多 15 个会话 / 每会话 200 条消息）
 - 支持多会话并发执行；切换会话不影响后台流，停止操作仅作用于当前会话
-- 本地服务设置页，可配置 MCP 根目录、UI/MCP 端口及只读模式
+- 本地服务设置页，可配置默认工作空间、文件修改权限及 UI 端口
 - 会话执行期间发送按钮切换为停止按钮，点击后调用后端取消接口并关闭当前 SSE 流
 - **会话重命名 / 删除**（悬停会话项显示操作按钮）
 - 历史消息完整重放（含 node 标签、tool 消息、审批记录）
@@ -115,6 +109,33 @@ your-agent-ui/
 | SSE | `POST /chat/invoke_stream` | 首次发送，`text/event-stream` |
 | SSE | `POST /chat/resume_stream` | 审批后恢复 |
 | JSON | `POST /chat/{thread_id}/cancel` | 取消指定会话当前正在执行的任务 |
+
+首次发送与中断恢复都会携带当前会话启动时获取的 function-tool 定义：
+
+```json
+{
+  "thread_id": "session-...",
+  "message": "读取 README",
+  "tools": [
+    {
+      "type": "function",
+      "function": {
+        "name": "read_text_file",
+        "description": "Read a text file",
+        "parameters": {
+          "type": "object",
+          "properties": {
+            "path": { "type": "string" }
+          },
+          "required": ["path"]
+        }
+      }
+    }
+  ]
+}
+```
+
+`/chat/resume_stream` 使用同一 `tools` 字段，并额外携带 `resume` 与可选的 `interrupt_id`。同一轮中断循环始终复用首次发送时的工具快照。
 
 SSE 事件格式：
 
