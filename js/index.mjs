@@ -672,7 +672,7 @@ import { render as renderMarkdown } from "./markdown.mjs";
 	 *     </div>
 	 *   </div>
 	 */
-	function createToolGroup(container = dom.chatContainer) {
+	function createToolGroup(container = dom.chatContainer, beforeNode = null) {
 		const group = document.createElement("div");
 		group.className = "message tool-group collapsible collapsed";
 
@@ -708,7 +708,11 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		group._header = header;
 		group._items = [];
 
-		container.appendChild(group);
+		if (beforeNode?.parentNode === container) {
+			container.insertBefore(group, beforeNode);
+		} else {
+			container.appendChild(group);
+		}
 		scrollToBottom();
 		return group;
 	}
@@ -1214,7 +1218,9 @@ import { render as renderMarkdown } from "./markdown.mjs";
 					turnId: ctx.turnId,
 				};
 
-				if (!ctx.toolGroup) ctx.toolGroup = createToolGroup(ctx.container);
+				if (!ctx.toolGroup) {
+					ctx.toolGroup = createToolGroup(ctx.container, ctx.agentDiv);
+				}
 				const entry = appendToolItem(ctx.toolGroup, msg, { autoExpand: true });   // 拿到 entry
 
 				ctx.toolBubbles = ctx.toolBubbles || {};
@@ -1289,7 +1295,9 @@ import { render as renderMarkdown } from "./markdown.mjs";
 						toolCallId: callId,
 						turnId: ctx.turnId,
 					};
-					if (!ctx.toolGroup) ctx.toolGroup = createToolGroup(ctx.container);
+					if (!ctx.toolGroup) {
+						ctx.toolGroup = createToolGroup(ctx.container, ctx.agentDiv);
+					}
 					appendToolItem(ctx.toolGroup, msg, { autoExpand: true });
 					ctx.extraMsgs.push(msg);
 				}
@@ -1345,8 +1353,19 @@ import { render as renderMarkdown } from "./markdown.mjs";
 			}
 			// 事件处理也需保护：单个事件异常不能中断整个流
 			try {
-				if (data.type === "interrupt") interrupts.push(data);
-				else handleEvent(data, agentDiv, ctx);
+				if (data.type === "interrupt") {
+					const kind = data.interrupt?.kind;
+					if (kind === "tool_approval" || kind === "external_tool") {
+						interrupts.push(data);
+					} else {
+						console.debug(
+							"[agent-ui] 忽略不支持的中断:",
+							kind || "unknown"
+						);
+					}
+				} else {
+					handleEvent(data, agentDiv, ctx);
+				}
 			} catch (e) {
 				console.error("事件处理失败:", data, e);
 			}
@@ -1402,13 +1421,16 @@ import { render as renderMarkdown } from "./markdown.mjs";
 	async function resumeBySSE(interruptInfo, answer, ctx) {
 		const { div, cursor } = createAgentBubble(ctx.container);
 		beginTurn(ctx);
+		ctx.agentDiv = div;
 		try {
 			const body = {
 				thread_id: ctx.session.id,
 				resume: answer,
 				tools: ctx.tools,
 			};
-			if (interruptInfo?.id) body.interrupt_id = interruptInfo.id;
+			if (interruptInfo?.interrupt?.id) {
+				body.interrupt_id = interruptInfo.interrupt.id;
+			}
 			return await consumeSSE(CONFIG.sseResumeUrl, body, div, ctx);
 		} finally {
 			cursor.remove();
@@ -1433,24 +1455,58 @@ import { render as renderMarkdown } from "./markdown.mjs";
 	// ==================== 6. 中断审批 + 主流程 ====================
 	function waitForInterruptApproval(interruptInfo, ctx) {
 		return new Promise((resolve, reject) => {
-			const payload = interruptInfo?.value;
-			const display =
-				typeof payload === "string"
-					? payload
-					: payload != null
-						? JSON.stringify(payload)
-						: "(无审批内容)";
+			const interrupt = interruptInfo?.interrupt;
+			if (interrupt?.kind !== "tool_approval") {
+				reject(new Error(`不支持的中断类型：${interrupt?.kind || "unknown"}`));
+				return;
+			}
+
+			const display = interrupt.message || "即将调用工具，请确认是否继续。";
+			const toolNames = Array.isArray(interrupt.data?.tool_names)
+				? interrupt.data.tool_names.filter((name) => typeof name === "string")
+				: [];
+			const configuredOptions =
+				interrupt.response?.type === "choice" &&
+				Array.isArray(interrupt.response.options)
+					? interrupt.response.options.filter(
+							(option) => option && typeof option.value === "string"
+						)
+					: [];
+			const options = configuredOptions.length > 0
+				? configuredOptions
+				: [
+						{ value: "y", label: "允许" },
+						{ value: "n", label: "拒绝" },
+					];
 
 			const div = document.createElement("div");
 			div.className = "message interrupt";
 			div.innerHTML = `
-        <div>⚠️ <strong>需要审批</strong></div>
-        <div style="margin-top:6px;font-size:13px;">${escapeHtml(display)}</div>
-        <div class="actions">
-          <button class="approve">批准</button>
-          <button class="reject">拒绝</button>
-        </div>
+        <div><strong>需要审批</strong></div>
+        <div class="interrupt-message"></div>
+        <div class="interrupt-tools" hidden></div>
+        <div class="actions"></div>
       `;
+			div.querySelector(".interrupt-message").textContent = display;
+			const toolsElement = div.querySelector(".interrupt-tools");
+			if (toolNames.length > 0) {
+				toolsElement.hidden = false;
+				toolsElement.textContent = `工具：${toolNames.join("、")}`;
+			}
+			const actions = div.querySelector(".actions");
+			options.forEach((option) => {
+				const button = document.createElement("button");
+				button.className =
+					option.value === "y"
+						? "approve"
+						: option.value === "n"
+							? "reject"
+							: "";
+				button.textContent = option.label || option.value;
+				button.onclick = () =>
+					finish(option.value, `已选择：${option.label || option.value}`);
+				actions.appendChild(button);
+			});
 			ctx.container.appendChild(div);
 			scrollToBottom();
 
@@ -1459,8 +1515,8 @@ import { render as renderMarkdown } from "./markdown.mjs";
 				if (settled) return;
 				settled = true;
 				ctx.run.cancelWait = null;
-				const actions = div.querySelector(".actions");
-				if (actions) actions.remove();
+				const actionElement = div.querySelector(".actions");
+				if (actionElement) actionElement.remove();
 
 				const result = document.createElement("div");
 				result.style.cssText = "margin-top:6px;font-size:13px;font-weight:600;";
@@ -1485,13 +1541,65 @@ import { render as renderMarkdown } from "./markdown.mjs";
 			};
 
 			ctx.run.cancelWait = () => finish(null, "已停止", true);
-			div.querySelector(".approve").onclick = () => finish("y", "✅ 已批准");
-			div.querySelector(".reject").onclick = () => finish("n", "❌ 已拒绝");
 		});
 	}
 
+	async function executeExternalToolInterrupt(interruptInfo, ctx) {
+		const interrupt = interruptInfo?.interrupt;
+		const toolCall = interrupt?.data?.tool_call;
+		const toolCallId =
+			typeof toolCall?.id === "string" && toolCall.id
+				? toolCall.id
+				: null;
+		const toolName =
+			typeof toolCall?.name === "string" && toolCall.name
+				? toolCall.name
+				: null;
+		const toolArgs =
+			toolCall?.args &&
+			typeof toolCall.args === "object" &&
+			!Array.isArray(toolCall.args)
+				? toolCall.args
+				: {};
+
+		if (interrupt?.kind !== "external_tool") {
+			throw new Error(`不支持的中断类型：${interrupt?.kind || "unknown"}`);
+		}
+
+		const resultPayload = {
+			type: "tool_result",
+			tool_call_id: toolCallId,
+			name: toolName,
+			is_error: false,
+			result: null,
+		};
+
+		if (!toolCallId || !toolName) {
+			resultPayload.is_error = true;
+			resultPayload.error = {
+				message: "external_tool 中断缺少有效的 tool_call.id 或 tool_call.name",
+			};
+			return JSON.stringify(resultPayload);
+		}
+
+		try {
+			const result = await callLocalMcpTool(
+				ctx.session.id,
+				toolName,
+				toolArgs
+			);
+			resultPayload.result = result;
+			resultPayload.is_error = result?.isError === true;
+		} catch (error) {
+			resultPayload.is_error = true;
+			resultPayload.error = { message: error.message };
+		}
+
+		return JSON.stringify(resultPayload);
+	}
+
 	/**
-	 * 核心循环：首次请求 → 若返回 interrupt 则等待审批 → 恢复 → 循环。
+	 * 核心循环：首次请求 → 处理中断 → 恢复 → 循环。
 	 * @param {(ctx) => Promise<object|null>} initialFn
 	 * @param {(interrupt, answer, ctx) => Promise<object|null>} resumeFn
 	 * @param {object} ctx
@@ -1501,7 +1609,15 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		while (true) {
 			const interruptInfo = await fn(ctx);
 			if (!interruptInfo) break;
-			const answer = await waitForInterruptApproval(interruptInfo, ctx);
+			const kind = interruptInfo.interrupt?.kind;
+			let answer;
+			if (kind === "tool_approval") {
+				answer = await waitForInterruptApproval(interruptInfo, ctx);
+			} else if (kind === "external_tool") {
+				answer = await executeExternalToolInterrupt(interruptInfo, ctx);
+			} else {
+				break;
+			}
 			fn = (c) => resumeFn(interruptInfo, answer, c);
 		}
 	}
@@ -1657,6 +1773,7 @@ import { render as renderMarkdown } from "./markdown.mjs";
 			session: sessionSnapshot,
 			run,
 			tools,
+			agentDiv,
 			turnId: "turn-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
 		};
 		state.runs.set(sessionSnapshot.id, run);

@@ -620,6 +620,15 @@ body {
 	border: 1px solid var(--danger-border);
 	border-bottom-left-radius: 4px;
 }
+.message.interrupt .interrupt-message,
+.message.interrupt .interrupt-tools {
+	margin-top: 6px;
+	font-size: 13px;
+}
+.message.interrupt .interrupt-tools {
+	color: var(--danger-strong);
+	font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
 .message.interrupt .actions {
 	margin-top: 8px;
 	display: flex;
@@ -634,6 +643,10 @@ body {
 }
 .message.interrupt .approve { background: var(--success); color: var(--primary-on); }
 .message.interrupt .reject { background: var(--danger); color: var(--primary-on); }
+.message.interrupt button:not(.approve):not(.reject) {
+	background: var(--surface-muted);
+	color: var(--text);
+}
 
 /* 错误提示气泡 */
 .message.error {

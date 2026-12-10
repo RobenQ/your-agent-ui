@@ -145,9 +145,60 @@ SSE 事件格式：
 { "type": "node", "name": "..." }
 { "type": "tool_start", "name": "...", "input": {} }
 { "type": "tool_end", "name": "...", "output": "..." }
-{ "type": "interrupt", "id": "...", "value": "..." }
+{
+  "type": "interrupt",
+  "role": "system",
+  "opType": "interrupt",
+  "interrupt": {
+    "id": "...",
+    "version": 1,
+    "kind": "tool_approval",
+    "message": "即将调用工具，请确认是否继续。",
+    "data": { "tool_names": ["search", "calculate"] },
+    "response": {
+      "type": "choice",
+      "required": true,
+      "options": [
+        { "value": "y", "label": "允许" },
+        { "value": "n", "label": "拒绝" }
+      ]
+    }
+  }
+}
+{
+  "type": "interrupt",
+  "role": "system",
+  "opType": "interrupt",
+  "interrupt": {
+    "id": "...",
+    "version": 1,
+    "kind": "external_tool",
+    "message": "请在客户端执行工具并返回执行结果。",
+    "data": {
+      "tool_call": {
+        "id": "call_123",
+        "name": "read_text_file",
+        "args": { "path": "/path/to/file" }
+      }
+    },
+    "response": {
+      "type": "tool_result",
+      "required": true
+    }
+  }
+}
 { "type": "error", "message": "..." }
 { "type": "done" }
+```
+
+`external_tool` 会由当前会话的本地 MCP 执行，并将结果序列化为 JSON 字符串，通过 `/chat/resume_stream` 的 `resume` 字段回传：
+
+```json
+{
+  "thread_id": "session-...",
+  "interrupt_id": "...",
+  "resume": "{\"type\":\"tool_result\",\"tool_call_id\":\"call_123\",\"name\":\"read_text_file\",\"is_error\":false,\"result\":{}}"
+}
 ```
 
 ## 本次优化要点
