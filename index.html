@@ -15,10 +15,16 @@
 		<button class="new-session" id="newSessionBtn" title="新建会话" aria-label="新建会话">＋</button>
 	</div>
 	<div class="session-list" id="sessionList" role="list"></div>
+	<div class="sidebar-footer">
+		<button class="settings-button" id="settingsBtn" type="button" title="设置">
+			<span class="settings-icon" aria-hidden="true">⚙</span>
+			<span>设置</span>
+		</button>
+	</div>
 </aside>
 
 <!-- 右侧：主聊天区 -->
-<main class="chat-main">
+<main class="chat-main" id="chatPage">
 	<div class="header">
 		<span class="title">🤖 your-agent</span>
 	</div>
@@ -35,7 +41,71 @@
 	</div>
 </main>
 
-<script src="./js/markdown.js"></script>
-<script src="./js/index.js"></script>
+<!-- 设置页：复用左侧导航，右侧显示本地服务配置 -->
+<main class="settings-main" id="settingsPage" hidden>
+	<div class="header">
+		<span class="title">设置</span>
+	</div>
+
+	<div class="settings-content">
+		<form class="settings-form" id="settingsForm" novalidate>
+			<div class="settings-heading">
+				<div>
+					<h1>本地服务</h1>
+					<p>修改后需要重启应用才能生效。</p>
+				</div>
+				<span class="restart-badge">重启后生效</span>
+			</div>
+
+			<div class="setting-row">
+				<div class="setting-copy">
+					<label for="mcpRootInput">MCP_ROOT</label>
+					<p>Filesystem MCP 可以访问的本地根目录。</p>
+				</div>
+				<div class="path-control">
+					<input id="mcpRootInput" name="mcpRoot" type="text" autocomplete="off" required>
+					<button class="secondary-button" id="selectMcpRootBtn" type="button" hidden>选择目录</button>
+				</div>
+			</div>
+
+			<div class="setting-row">
+				<div class="setting-copy">
+					<label for="uiPortInput">UI_PORT</label>
+					<p>本地页面服务监听端口。</p>
+				</div>
+				<input class="port-input" id="uiPortInput" name="uiPort" type="number" min="1" max="65535" step="1" required>
+			</div>
+
+			<div class="setting-row">
+				<div class="setting-copy">
+					<label for="mcpPortInput">MCP_PORT</label>
+					<p>Filesystem MCP Streamable HTTP 端口。</p>
+				</div>
+				<input class="port-input" id="mcpPortInput" name="mcpPort" type="number" min="1" max="65535" step="1" required>
+			</div>
+
+			<div class="setting-row">
+				<div class="setting-copy">
+					<label for="mcpReadOnlyInput">MCP_READ_ONLY</label>
+					<p>开启后仅提供不会修改文件系统的工具。</p>
+				</div>
+				<label class="toggle-control">
+					<input id="mcpReadOnlyInput" name="mcpReadOnly" type="checkbox">
+					<span class="toggle-track" aria-hidden="true"></span>
+					<span class="toggle-label">只读模式</span>
+				</label>
+			</div>
+
+			<div class="settings-feedback" id="settingsFeedback" role="status" aria-live="polite"></div>
+			<div class="settings-actions">
+				<button class="secondary-button" id="reloadSettingsBtn" type="button">重新加载</button>
+				<button class="secondary-button" id="saveRestartBtn" type="button" hidden>保存并重启</button>
+				<button class="primary-button" id="saveSettingsBtn" type="submit">保存设置</button>
+			</div>
+		</form>
+	</div>
+</main>
+
+<script type="module" src="./js/index.mjs"></script>
 </body>
 </html>

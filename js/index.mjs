@@ -11,6 +11,8 @@
  *   6. Controller    发送入口 + 中断审批循环
  * ------------------------------------------------------------
  */
+import { render as renderMarkdown } from "./markdown.mjs";
+
 (function () {
 	"use strict";
 
@@ -147,6 +149,7 @@
 	const state = {
 		currentSession: null,
 		runs: new Map(),
+		view: "chat",
 	};
 
 	// ==================== 4. UI 层 ====================
@@ -155,7 +158,153 @@
 		userInput: document.getElementById("userInput"),
 		sendBtn: document.getElementById("sendBtn"),
 		sessionListEl: document.getElementById("sessionList"),
+		chatPage: document.getElementById("chatPage"),
+		settingsPage: document.getElementById("settingsPage"),
+		settingsBtn: document.getElementById("settingsBtn"),
+		settingsForm: document.getElementById("settingsForm"),
+		settingsFeedback: document.getElementById("settingsFeedback"),
+		mcpRootInput: document.getElementById("mcpRootInput"),
+		uiPortInput: document.getElementById("uiPortInput"),
+		mcpPortInput: document.getElementById("mcpPortInput"),
+		mcpReadOnlyInput: document.getElementById("mcpReadOnlyInput"),
+		selectMcpRootBtn: document.getElementById("selectMcpRootBtn"),
+		reloadSettingsBtn: document.getElementById("reloadSettingsBtn"),
+		saveRestartBtn: document.getElementById("saveRestartBtn"),
+		saveSettingsBtn: document.getElementById("saveSettingsBtn"),
 	};
+	const desktopBridge = window.desktopApp;
+
+	function setView(view, { renderList = true } = {}) {
+		state.view = view;
+		dom.chatPage.hidden = view !== "chat";
+		dom.settingsPage.hidden = view !== "settings";
+		dom.settingsBtn.classList.toggle("active", view === "settings");
+		dom.settingsBtn.setAttribute(
+			"aria-current",
+			view === "settings" ? "page" : "false"
+		);
+		if (renderList) renderSessionList();
+	}
+
+	function showChatView(options) {
+		setView("chat", options);
+	}
+
+	function setSettingsFeedback(message = "", type = "") {
+		dom.settingsFeedback.textContent = message;
+		dom.settingsFeedback.className = "settings-feedback";
+		if (type) dom.settingsFeedback.classList.add(type);
+	}
+
+	function setSettingsBusy(busy) {
+		[
+			dom.mcpRootInput,
+			dom.uiPortInput,
+			dom.mcpPortInput,
+			dom.mcpReadOnlyInput,
+			dom.selectMcpRootBtn,
+			dom.reloadSettingsBtn,
+			dom.saveRestartBtn,
+			dom.saveSettingsBtn,
+		].forEach((element) => {
+			if (element) element.disabled = busy;
+		});
+		dom.settingsForm.setAttribute("aria-busy", String(busy));
+	}
+
+	async function parseSettingsResponse(response) {
+		let payload = {};
+		try {
+			payload = await response.json();
+		} catch {
+			// Preserve the HTTP status as the fallback error.
+		}
+		if (!response.ok) {
+			throw new Error(payload.error || `请求失败（HTTP ${response.status}）`);
+		}
+		return payload;
+	}
+
+	function applySettingsToForm(settings) {
+		dom.mcpRootInput.value = settings.mcpRoot || "";
+		dom.uiPortInput.value = settings.uiPort || "";
+		dom.mcpPortInput.value = settings.mcpPort || "";
+		dom.mcpReadOnlyInput.checked = settings.mcpReadOnly === true;
+	}
+
+	async function loadSettingsForm() {
+		setSettingsBusy(true);
+		setSettingsFeedback("正在读取配置…");
+		try {
+			const response = await fetch("/local-settings", {
+				headers: { Accept: "application/json" },
+			});
+			const payload = await parseSettingsResponse(response);
+			applySettingsToForm(payload.settings);
+
+			const hasPendingChanges =
+				JSON.stringify(payload.settings) !== JSON.stringify(payload.active);
+			setSettingsFeedback(
+				hasPendingChanges ? "已保存的配置将在重启后生效。" : "当前配置已生效。",
+				hasPendingChanges ? "" : "success"
+			);
+		} catch (error) {
+			setSettingsFeedback(error.message, "error");
+		} finally {
+			setSettingsBusy(false);
+		}
+	}
+
+	async function showSettingsView() {
+		setView("settings");
+		await loadSettingsForm();
+	}
+
+	function readSettingsForm() {
+		if (!dom.settingsForm.reportValidity()) return null;
+		const settings = {
+			mcpRoot: dom.mcpRootInput.value.trim(),
+			uiPort: Number(dom.uiPortInput.value),
+			mcpPort: Number(dom.mcpPortInput.value),
+			mcpReadOnly: dom.mcpReadOnlyInput.checked,
+		};
+		if (settings.uiPort === settings.mcpPort) {
+			setSettingsFeedback("UI_PORT 和 MCP_PORT 不能相同。", "error");
+			dom.mcpPortInput.focus();
+			return null;
+		}
+		return settings;
+	}
+
+	async function saveSettings({ restart = false } = {}) {
+		const settings = readSettingsForm();
+		if (!settings) return;
+
+		setSettingsBusy(true);
+		setSettingsFeedback("正在保存配置…");
+		try {
+			const response = await fetch("/local-settings", {
+				method: "PUT",
+				headers: {
+					Accept: "application/json",
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify(settings),
+			});
+			await parseSettingsResponse(response);
+			setSettingsFeedback(
+				restart ? "配置已保存，正在重启…" : "配置已保存，重启应用后生效。",
+				"success"
+			);
+			if (restart && typeof desktopBridge?.restart === "function") {
+				await desktopBridge.restart();
+			}
+		} catch (error) {
+			setSettingsFeedback(error.message, "error");
+		} finally {
+			setSettingsBusy(false);
+		}
+	}
 
 	function escapeHtml(str) {
 		return String(str).replace(
@@ -357,9 +506,9 @@
 
 		const useMarkdown =
 			opts.markdown !== undefined ? opts.markdown : msg.role === "agent";
-		if (useMarkdown && window.Markdown) {
+		if (useMarkdown) {
 			text.classList.add("markdown");
-			text.innerHTML = window.Markdown.render(msg.content || "");
+			text.innerHTML = renderMarkdown(msg.content || "");
 		} else {
 			text.textContent = msg.content || "";
 		}
@@ -614,12 +763,11 @@
 	 * 流式过程中保持纯文本以保证性能，结束后一次性渲染。
 	 */
 	function renderAgentMarkdown(agentDiv) {
-		if (!window.Markdown) return;
 		const content = agentDiv.querySelector(".content");
 		if (!content) return;
 		const raw = content.textContent || "";
 		content.classList.add("markdown");
-		content.innerHTML = window.Markdown.render(raw);
+		content.innerHTML = renderMarkdown(raw);
 		scrollToBottom();
 	}
 
@@ -682,7 +830,8 @@
 	function createSessionItem(s) {
 		const item = document.createElement("div");
 		item.className =
-			"session-item" + (state.currentSession?.id === s.id ? " active" : "");
+			"session-item" +
+			(state.view === "chat" && state.currentSession?.id === s.id ? " active" : "");
 		item.dataset.id = s.id;
 
 		// 主体（标题 + 时间）
@@ -833,6 +982,7 @@
 		const session = SessionStore.get(sessionId);
 		if (!session) return;
 
+		showChatView({ renderList: false });
 		state.currentSession = session;
 
 		dom.chatContainer.innerHTML = "";
@@ -1280,6 +1430,21 @@
 		renderSessionList();
 	}
 
+	async function logMcpTools() {
+		try {
+			const response = await fetch("/local-mcp/tools", {
+				headers: { Accept: "application/json" },
+			});
+			if (!response.ok) {
+				throw new Error(`HTTP ${response.status}`);
+			}
+			const { tools = [] } = await response.json();
+			console.log(`[agent-ui] MCP tools (${tools.length}):`, tools);
+		} catch (error) {
+			console.warn("[agent-ui] 获取 MCP tools 失败:", error);
+		}
+	}
+
 	async function sendMessage() {
 		const sessionSnapshot = state.currentSession;
 		if (!sessionSnapshot) return;
@@ -1292,6 +1457,8 @@
 
 		const message = dom.userInput.value.trim();
 		if (!message) return;
+
+		void logMcpTools();
 
 		dom.userInput.value = "";
 		resizeUserInput();
@@ -1356,6 +1523,7 @@
 	}
 
 	function clearChat() {
+		showChatView({ renderList: false });
 		const s = SessionStore.create();
 		state.currentSession = s;
 		dom.chatContainer.innerHTML = "";
@@ -1378,6 +1546,31 @@
 	// 新建会话
 	const newSessionBtn = document.getElementById("newSessionBtn");
 	if (newSessionBtn) newSessionBtn.addEventListener("click", clearChat);
+
+	dom.settingsBtn.addEventListener("click", () => void showSettingsView());
+	dom.settingsForm.addEventListener("submit", (event) => {
+		event.preventDefault();
+		void saveSettings();
+	});
+	dom.reloadSettingsBtn.addEventListener("click", () => void loadSettingsForm());
+	dom.saveRestartBtn.addEventListener("click", () => {
+		void saveSettings({ restart: true });
+	});
+
+	if (typeof desktopBridge?.selectDirectory === "function") {
+		dom.selectMcpRootBtn.hidden = false;
+		dom.selectMcpRootBtn.addEventListener("click", async () => {
+			try {
+				const selected = await desktopBridge.selectDirectory();
+				if (selected) dom.mcpRootInput.value = selected;
+			} catch (error) {
+				setSettingsFeedback(`无法选择目录：${error.message}`, "error");
+			}
+		});
+	}
+	if (typeof desktopBridge?.restart === "function") {
+		dom.saveRestartBtn.hidden = false;
+	}
 
 	// 暴露给控制台调试使用
 	window.clearChat = clearChat;

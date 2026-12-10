@@ -8,11 +8,11 @@
  *   3. 流式友好：支持「未闭合代码块」的容错渲染。
  * ------------------------------------------------------------
  * 用法：
- *   Markdown.render("# hi")            -> "<h1>hi</h1>"
- *   Markdown.renderInline("**hi**")    -> "<strong>hi</strong>"
+ *   import { render, renderInline } from "./markdown.mjs";
+ *   render("# hi")            -> "<h1>hi</h1>"
+ *   renderInline("**hi**")    -> "<strong>hi</strong>"
  */
-(function (global) {
-	"use strict";
+"use strict";
 
 	function escapeHtml(str) {
 		return String(str).replace(
@@ -252,5 +252,4 @@
 		return out.join("\n");
 	}
 
-	global.Markdown = { render, renderInline, escapeHtml };
-})(window);
+export { render, renderInline, escapeHtml };

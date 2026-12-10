@@ -1,8 +1,75 @@
 # your-agent-ui
 
-一个简单的 chat agent 前端页面。
+一个基于 Electron 的 chat agent 桌面应用。
 
 配合 `your-agent`、`your-agent-mcp-server` 使用，可快速实现一个支持 tool call、工具调用审批、skill 的 chat agent。
+
+## 启动
+
+要求 Node.js 24 或更高版本。
+
+```bash
+npm install
+npm start
+```
+
+该命令会同时启动：
+
+- Electron 桌面窗口
+- Agent UI：`http://127.0.0.1:4173`
+- Filesystem MCP：`http://127.0.0.1:8765/mcp`
+
+如需仅启动原有 Web 版本：
+
+```bash
+npm run start:web
+```
+
+## 打包
+
+生成当前 Mac 架构的 `.dmg` 与 `.zip`：
+
+```bash
+npm run dist:mac
+```
+
+生成 Windows x64 NSIS 安装包：
+
+```bash
+npm run dist:win
+```
+
+产物位于 `dist/`。开发模式下 Filesystem MCP 默认授权项目目录；安装包模式下默认授权当前用户家目录中的 `your-agent` 目录（首次启动时自动创建），也可在启动前通过 `MCP_ROOT` 指定。
+
+当前构建未配置 Apple Developer 签名与公证，适合本机测试。正式分发时需提供 Developer ID Application 证书并完成 notarization。
+
+Filesystem MCP 默认仅允许读取当前项目目录。可通过环境变量调整：
+
+```bash
+# 开启写入权限
+MCP_READ_ONLY=false npm start
+
+# 修改授权目录和端口
+MCP_ROOT=/path/to/workspace MCP_PORT=8765 npm start
+
+# 允许局域网内的 Agent 连接
+MCP_HOST=0.0.0.0 MCP_PORT=8765 npm start
+```
+
+将 MCP 暴露到局域网时，应同时使用主机防火墙限制 Agent IP；该服务不要直接暴露到公网。
+
+## 本地服务设置
+
+点击左侧底部的“设置”进入配置页，可修改：
+
+- `MCP_ROOT`
+- `UI_PORT`
+- `MCP_PORT`
+- `MCP_READ_ONLY`
+
+配置保存后需要重启应用。Electron 桌面端支持选择目录及“保存并重启”；Web 模式需要手工输入目录并自行重启服务。
+
+配置优先级为：环境变量 > 设置页保存值 > 默认值。开发模式配置保存在 `.electron-data/settings.json`，安装包配置保存在 Electron 用户数据目录。
 
 ## 功能
 
@@ -14,6 +81,7 @@
 - 工具调用审批（interrupt → 批准/拒绝 → 自动恢复）
 - 多会话管理，本地持久化（localStorage，最多 15 个会话 / 每会话 200 条消息）
 - 支持多会话并发执行；切换会话不影响后台流，停止操作仅作用于当前会话
+- 本地服务设置页，可配置 MCP 根目录、UI/MCP 端口及只读模式
 - 会话执行期间发送按钮切换为停止按钮，点击后调用后端取消接口并关闭当前 SSE 流
 - **会话重命名 / 删除**（悬停会话项显示操作按钮）
 - 历史消息完整重放（含 node 标签、tool 消息、审批记录）
@@ -22,10 +90,14 @@
 
 ```
 your-agent-ui/
+├── electron/
+│   ├── main.mjs        # Electron 主进程与本地服务生命周期
+│   └── preload.mjs     # 安全预加载层
 ├── index.html          # 页面结构
 ├── css/index.css       # 样式
-├── js/index.js         # 主逻辑
-└── js/markdown.js      # 轻量 Markdown 渲染器（无依赖）
+├── js/index.mjs        # 主逻辑
+├── js/markdown.mjs     # 轻量 Markdown 渲染器（无依赖）
+└── js/start.mjs        # UI、Filesystem MCP 与 MCP Client 启动服务
 ```
 
 ## 配置后端地址
@@ -34,7 +106,7 @@ your-agent-ui/
 
 1. URL 参数：`index.html?base=http://your-host:8090`
 2. localStorage：`localStorage.setItem("agent_base_url", "http://your-host:8090")`
-3. 修改 `js/index.js` 中的 `DEFAULT_CONFIG.baseUrl`
+3. 修改 `js/index.mjs` 中的 `DEFAULT_CONFIG.baseUrl`
 
 ## 后端接口约定
 
@@ -92,7 +164,7 @@ SSE 事件格式：
 
 ## Markdown 渲染
 
-- 使用自研轻量渲染器 `js/markdown.js`，**无第三方依赖、可离线**。
+- 使用自研轻量渲染器 `js/markdown.mjs`，**无第三方依赖、可离线**。
 - **安全**：先整体 HTML 转义再生成受控标签，杜绝 XSS。
 - **性能**：流式过程中保持纯文本（避免每 token 重解析），流结束后一次性渲染为 Markdown。
 - 支持：标题、粗体/斜体/删除线、行内代码、代码块（带语言标识）、链接、图片、有序/无序列表、引用、分割线、表格。
