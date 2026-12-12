@@ -152,6 +152,13 @@ try {
     () => evaluate(cdp, "Boolean(document.querySelector('.session-item'))"),
     "initial session"
   );
+  await waitFor(
+    () => evaluate(
+      cdp,
+      "document.querySelector('#workspaceButtonLabel').textContent === 'workspace'"
+    ),
+    "visible workspace label"
+  );
 
   const stateExpression = `(() => ({
     width: innerWidth,
@@ -162,7 +169,8 @@ try {
     backdropHidden: document.querySelector('#sidebarBackdrop').hidden,
     chatVisible: !document.querySelector('#chatPage').hidden,
     settingsVisible: !document.querySelector('#settingsPage').hidden,
-    menuVisible: getComputedStyle(document.querySelector('#mobileMenuBtn')).display !== 'none'
+    menuVisible: getComputedStyle(document.querySelector('#mobileMenuBtn')).display !== 'none',
+    workspaceLabel: document.querySelector('#workspaceButtonLabel').textContent
   }))()`;
 
   const initial = await evaluate(cdp, stateExpression);
@@ -173,6 +181,34 @@ try {
   assert.equal(initial.sidebarInert, true);
   assert.equal(initial.chatVisible, true);
   assert.equal(initial.menuVisible, true);
+  assert.equal(initial.workspaceLabel, "workspace");
+
+  await evaluate(
+    cdp,
+    "document.querySelector('#directoryDialog').showModal()"
+  );
+  const directoryDialog = await evaluate(
+    cdp,
+    `(() => {
+      const dialog = document.querySelector('#directoryDialog');
+      const rect = dialog.getBoundingClientRect();
+      return {
+        open: dialog.open,
+        left: Math.round(rect.left),
+        top: Math.round(rect.top),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+        overflow: dialog.scrollWidth > dialog.clientWidth
+      };
+    })()`
+  );
+  assert.equal(directoryDialog.open, true);
+  assert.equal(directoryDialog.left, 0);
+  assert.equal(directoryDialog.top, 0);
+  assert.equal(directoryDialog.width, 390);
+  assert.equal(directoryDialog.height, 844);
+  assert.equal(directoryDialog.overflow, false);
+  await evaluate(cdp, "document.querySelector('#directoryDialog').close()");
 
   await click(cdp, "#mobileMenuBtn");
   const opened = await evaluate(cdp, stateExpression);

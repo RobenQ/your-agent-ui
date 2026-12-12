@@ -65,7 +65,9 @@ MCP_ROOT=/path/to/workspace npm start
 
 配置保存后需要重启应用。桌面端提供“保存设置”和“保存并重启”；Web 端仅可查看配置，配置控件禁用且不显示保存按钮。`PUT /local-settings` 对 Web 请求固定返回 `403`，桌面端通过 Electron IPC 保存，不经过 HTTP 写接口。
 
-Electron 与 Web 模式均支持为会话通过系统文件夹选择器选择工作目录，这不修改应用配置。
+Electron 桌面端通过系统原生文件夹选择器切换会话工作目录。Web 端使用页面内的目录浏览器查看桌面主机“默认工作空间”下的目录，并将所选目录绑定到当前会话，不会在桌面主机上弹出系统选择器，也不能浏览授权根之外的位置。这两种操作都不修改应用配置。
+
+Web 目录浏览器只接收当前 Node 进程生成的不透明 `directoryId`、目录名称和层级关系，不接收目录绝对路径。Node 在列目录和最终选择时都会重新解析真实路径，并拒绝伪造 ID、`..` 越界以及指向授权根之外的符号链接或 Windows junction。目录采用按需加载，移动端使用全屏选择界面。
 
 配置优先级为：环境变量 > 设置页保存值 > 默认值。开发模式配置保存在 `.electron-data/settings.json`，安装包配置保存在 Electron 用户数据目录。桌面窗口与通过同一本地服务打开的浏览器页面共享这份配置。
 
@@ -86,6 +88,7 @@ ALLOW_LAN_ACCESS=true npm run start:web
 - Node 统一代理 Agent SSE，渲染进程不直连云端 Agent
 - 桌面窗口与浏览器页面实时同步会话、流式消息、工具调用和审批状态
 - 移动端默认收起会话栏，通过顶部菜单按钮打开会话抽屉
+- Web 端可浏览并选择桌面主机授权工作空间内的目录，桌面端继续使用原生目录选择器
 - 流式输出（token 逐字渲染 + 光标动画）
 - Reasoning 流式展示（生成时展开、正文开始后自动折叠、支持历史重放）
 - **Markdown 渲染**（标题、粗体/斜体、代码块、表格、列表、引用、链接等）
@@ -196,6 +199,7 @@ http://192.168.1.20:2617
 - 持久化会话位于主机的 `sessions.json`，最多保存 100 个会话、每个会话 1000 条消息。
 - 活动运行、未结束的流式 phase 和待审批信息保存在 Node 内存中；已完成阶段会写入 `sessions.json`。
 - 局域网 Web 端可以读取和操作会话、发送消息及调用当前允许的本地工具，但不能修改应用配置；`PUT /local-settings` 固定返回 `403`。
+- Web 目录浏览仅限 `MCP_ROOT`（设置页中的“默认工作空间”）及其真实子目录；目录接口不返回绝对路径，最终选择必须使用服务端签发的 `directoryId`。
 - 开启局域网访问应仅用于可信网络。
 
 ## 本地接口
@@ -208,6 +212,9 @@ http://192.168.1.20:2617
 | JSON | `POST /local-chat/cancel` | 取消指定运行 |
 | JSON | `GET /local-runs` | 查询所有活动运行 |
 | JSON | `GET /local-settings` | 读取当前配置；HTTP 写入被禁止 |
+| JSON | `GET /local-workspace-browser/roots` | 返回 Web 可浏览的授权根目录标识与名称 |
+| JSON | `GET /local-workspace-browser/children?directory_id=...` | 按需返回指定目录的面包屑和直属子目录 |
+| JSON | `PUT /local-workspace` | 绑定会话工作目录；Web 提交 `directoryId`，Electron 可提交原生 `workspaceRoot` |
 | JSON | `GET/PUT/PATCH/POST/DELETE /local-sessions` | 会话读取、写入、增量修改、迁移与删除 |
 
 ## Agent 接口约定

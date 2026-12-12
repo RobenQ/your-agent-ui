@@ -20,6 +20,7 @@ import {
   resolveDirectoryPath
 } from "./settings.mjs";
 import { AgentRunManager } from "./agent-run-manager.mjs";
+import { DirectoryBrowser } from "./directory-browser.mjs";
 import { SessionRepository } from "./session-store.mjs";
 import { WorkspaceManager } from "./workspace-manager.mjs";
 
@@ -80,6 +81,7 @@ const workspaceManager = new WorkspaceManager({
   serverEntry: mcpServerEntry,
   readOnly: mcpReadOnly
 });
+const directoryBrowser = new DirectoryBrowser(mcpRoot);
 const sessionRepository = new SessionRepository(sessionsFile);
 
 class LocalEventHub {
@@ -457,6 +459,37 @@ async function handleLocalApi(request, response, requestUrl) {
     return true;
   }
 
+  if (requestUrl.pathname === "/local-workspace-browser/roots") {
+    if (request.method !== "GET") {
+      response.writeHead(405, { Allow: "GET" });
+      response.end();
+      return true;
+    }
+    try {
+      sendJson(response, 200, { roots: await directoryBrowser.getRoots() });
+    } catch (error) {
+      sendApiError(response, error);
+    }
+    return true;
+  }
+
+  if (requestUrl.pathname === "/local-workspace-browser/children") {
+    if (request.method !== "GET") {
+      response.writeHead(405, { Allow: "GET" });
+      response.end();
+      return true;
+    }
+    try {
+      const result = await directoryBrowser.listChildren(
+        requestUrl.searchParams.get("directory_id")
+      );
+      sendJson(response, 200, result);
+    } catch (error) {
+      sendApiError(response, error);
+    }
+    return true;
+  }
+
   if (requestUrl.pathname === "/local-workspace") {
     try {
       if (request.method === "GET") {
@@ -468,9 +501,22 @@ async function handleLocalApi(request, response, requestUrl) {
       }
       if (request.method === "PUT") {
         const body = await readJsonBody(request);
+        if (
+          Object.hasOwn(body, "directoryId") &&
+          Object.hasOwn(body, "workspaceRoot")
+        ) {
+          const error = new Error(
+            "Use either directoryId or workspaceRoot, not both"
+          );
+          error.statusCode = 400;
+          throw error;
+        }
+        const requestedRoot = Object.hasOwn(body, "directoryId")
+          ? await directoryBrowser.resolveDirectory(body.directoryId)
+          : body.workspaceRoot;
         const workspace = await workspaceManager.ensureWorkspace(
           body.sessionId,
-          body.workspaceRoot
+          requestedRoot
         );
         sendJson(response, 200, { workspace });
         return true;

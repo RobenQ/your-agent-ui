@@ -43,7 +43,7 @@
 				<div class="workspace-control">
 					<button class="workspace-button" id="selectWorkspaceBtn" type="button" title="更改当前会话的工作目录">
 						<span aria-hidden="true">📁</span>
-						<span>工作目录</span>
+						<span id="workspaceButtonLabel">工作目录</span>
 					</button>
 				</div>
 				<button id="sendBtn" aria-label="发送消息">发送</button>
@@ -123,6 +123,28 @@
 		</form>
 	</div>
 </main>
+
+<dialog class="directory-dialog" id="directoryDialog" aria-labelledby="directoryDialogTitle">
+	<div class="directory-dialog-layout">
+		<header class="directory-dialog-header">
+			<div>
+				<h2 id="directoryDialogTitle">选择工作目录</h2>
+				<p>浏览桌面端已授权的工作空间</p>
+			</div>
+			<button class="directory-dialog-close" id="directoryDialogCloseBtn" type="button" title="关闭" aria-label="关闭">×</button>
+		</header>
+		<nav class="directory-breadcrumbs" id="directoryBreadcrumbs" aria-label="目录位置"></nav>
+		<div class="directory-browser-status" id="directoryBrowserStatus" role="status" aria-live="polite"></div>
+		<div class="directory-list" id="directoryList" role="list"></div>
+		<footer class="directory-dialog-actions">
+			<span class="directory-selection" id="directorySelection"></span>
+			<div>
+				<button class="secondary-button" id="directoryCancelBtn" type="button">取消</button>
+				<button class="primary-button" id="directorySelectBtn" type="button" disabled>选择当前目录</button>
+			</div>
+		</footer>
+	</div>
+</dialog>
 
 <script type="module" src="./js/index.mjs"></script>
 </body>

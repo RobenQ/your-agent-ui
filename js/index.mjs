@@ -217,11 +217,27 @@ import { render as renderMarkdown } from "./markdown.mjs";
 			return true;
 		},
 
-		setWorkspace(sessionId, workspaceRoot) {
+		async setWorkspace(sessionId, workspaceRoot) {
 			const target = this.sessions.find((s) => s.id === sessionId);
 			if (!target) return false;
-			target.workspaceRoot = workspaceRoot || null;
-			void this.patch(sessionId, { workspaceRoot: target.workspaceRoot });
+			const resolvedRoot = workspaceRoot || null;
+			await this.enqueue(async () => {
+				const response = await fetch("/local-sessions", {
+					method: "PATCH",
+					headers: {
+						Accept: "application/json",
+						"Content-Type": "application/json",
+					},
+					body: JSON.stringify({
+						sessionId,
+						changes: { workspaceRoot: resolvedRoot },
+						expectedRevision: target.revision || 0,
+						clientId: CLIENT_ID,
+					}),
+				});
+				const payload = await parseLocalResponse(response);
+				this.applyRemote(payload.session);
+			}, true);
 			return true;
 		},
 	};
@@ -244,6 +260,7 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		sessionListEl: document.getElementById("sessionList"),
 		chatPage: document.getElementById("chatPage"),
 		selectWorkspaceBtn: document.getElementById("selectWorkspaceBtn"),
+		workspaceButtonLabel: document.getElementById("workspaceButtonLabel"),
 		sidebar: document.querySelector(".sidebar"),
 		sidebarBackdrop: document.getElementById("sidebarBackdrop"),
 		mobileMenuBtn: document.getElementById("mobileMenuBtn"),
@@ -261,6 +278,14 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		reloadSettingsBtn: document.getElementById("reloadSettingsBtn"),
 		saveRestartBtn: document.getElementById("saveRestartBtn"),
 		saveSettingsBtn: document.getElementById("saveSettingsBtn"),
+		directoryDialog: document.getElementById("directoryDialog"),
+		directoryDialogCloseBtn: document.getElementById("directoryDialogCloseBtn"),
+		directoryBreadcrumbs: document.getElementById("directoryBreadcrumbs"),
+		directoryBrowserStatus: document.getElementById("directoryBrowserStatus"),
+		directoryList: document.getElementById("directoryList"),
+		directorySelection: document.getElementById("directorySelection"),
+		directoryCancelBtn: document.getElementById("directoryCancelBtn"),
+		directorySelectBtn: document.getElementById("directorySelectBtn"),
 	};
 	const desktopBridge = window.desktopApp;
 	const mobileLayout = window.matchMedia("(max-width: 760px)");
@@ -368,6 +393,12 @@ import { render as renderMarkdown } from "./markdown.mjs";
 
 	function setWorkspaceStatus(workspaceRoot, error = false) {
 		const fullText = workspaceRoot || "未设置工作目录";
+		const pathParts = String(workspaceRoot || "")
+			.split(/[\\/]/)
+			.filter(Boolean);
+		const isPath = pathParts.length > 1;
+		dom.workspaceButtonLabel.textContent =
+			isPath ? pathParts.at(-1) : "工作目录";
 		dom.selectWorkspaceBtn.title = fullText;
 		dom.selectWorkspaceBtn.setAttribute(
 			"aria-label",
@@ -376,10 +407,14 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		dom.selectWorkspaceBtn.classList.toggle("error", error);
 	}
 
-	async function ensureSessionWorkspace(session, workspaceRoot) {
+	async function ensureSessionWorkspace(
+		session,
+		{ workspaceRoot, directoryId } = {}
+	) {
 		if (!session) throw new Error("会话不存在");
 		const body = { sessionId: session.id };
 		if (workspaceRoot) body.workspaceRoot = workspaceRoot;
+		if (directoryId) body.directoryId = directoryId;
 
 		const response = await fetch("/local-workspace", {
 			method: "PUT",
@@ -392,8 +427,10 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		const payload = await parseLocalResponse(response);
 		const resolvedRoot = payload.workspace?.workspaceRoot || null;
 		const workspaceChanged = session.workspaceRoot !== resolvedRoot;
+		if (workspaceChanged) {
+			await SessionStore.setWorkspace(session.id, resolvedRoot);
+		}
 		session.workspaceRoot = resolvedRoot;
-		if (workspaceChanged) SessionStore.setWorkspace(session.id, resolvedRoot);
 		if (state.currentSession?.id === session.id) {
 			state.currentSession.workspaceRoot = resolvedRoot;
 			setWorkspaceStatus(resolvedRoot);
@@ -424,25 +461,18 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		const session = state.currentSession;
 		if (!session) return;
 
-		let selected = null;
+		if (typeof desktopBridge?.selectDirectory !== "function") {
+			await openDirectoryBrowser(session);
+			return;
+		}
+
 		try {
-			if (typeof desktopBridge?.selectDirectory === "function") {
-				selected = await desktopBridge.selectDirectory();
-			} else {
-				const response = await fetch("/local-directory-picker", {
-					method: "POST",
-					headers: {
-						Accept: "application/json",
-						"X-Your-Agent-UI": "1",
-					},
-				});
-				selected = (await parseLocalResponse(response)).directory;
-			}
+			const selected = await desktopBridge.selectDirectory();
 			if (!selected) return;
 
 			dom.selectWorkspaceBtn.disabled = true;
 			setWorkspaceStatus("正在切换工作目录…");
-			await ensureSessionWorkspace(session, selected);
+			await ensureSessionWorkspace(session, { workspaceRoot: selected });
 		} catch (error) {
 			if (state.currentSession?.id === session.id) {
 				setWorkspaceStatus(`切换失败：${error.message}`, true);
@@ -451,6 +481,152 @@ import { render as renderMarkdown } from "./markdown.mjs";
 			if (state.currentSession?.id === session.id) {
 				dom.selectWorkspaceBtn.disabled = false;
 			}
+		}
+	}
+
+	const directoryBrowserState = {
+		sessionId: null,
+		current: null,
+		busy: false,
+	};
+
+	function setDirectoryBrowserBusy(busy, message = "") {
+		directoryBrowserState.busy = busy;
+		dom.directoryBrowserStatus.textContent = message;
+		dom.directorySelectBtn.disabled = busy || !directoryBrowserState.current;
+		dom.directoryDialogCloseBtn.disabled = busy;
+		dom.directoryCancelBtn.disabled = busy;
+	}
+
+	function closeDirectoryBrowser() {
+		if (directoryBrowserState.busy || !dom.directoryDialog.open) return;
+		dom.directoryDialog.close();
+		directoryBrowserState.sessionId = null;
+		directoryBrowserState.current = null;
+		dom.selectWorkspaceBtn.focus();
+	}
+
+	function renderDirectoryBreadcrumbs(breadcrumbs) {
+		dom.directoryBreadcrumbs.replaceChildren();
+		breadcrumbs.forEach((directory, index) => {
+			if (index > 0) {
+				const separator = document.createElement("span");
+				separator.className = "directory-breadcrumb-separator";
+				separator.textContent = "›";
+				separator.setAttribute("aria-hidden", "true");
+				dom.directoryBreadcrumbs.append(separator);
+			}
+			const button = document.createElement("button");
+			button.type = "button";
+			button.textContent = directory.name;
+			button.title = directory.name;
+			button.disabled = index === breadcrumbs.length - 1;
+			button.addEventListener("click", () => {
+				void loadDirectory(directory.id);
+			});
+			dom.directoryBreadcrumbs.append(button);
+		});
+	}
+
+	function renderDirectoryChildren(children) {
+		dom.directoryList.replaceChildren();
+		if (children.length === 0) {
+			const empty = document.createElement("div");
+			empty.className = "directory-list-empty";
+			empty.textContent = "此目录中没有子目录";
+			dom.directoryList.append(empty);
+			return;
+		}
+
+		for (const directory of children) {
+			const button = document.createElement("button");
+			button.className = "directory-list-item";
+			button.type = "button";
+			button.setAttribute("role", "listitem");
+			button.title = directory.name;
+
+			const icon = document.createElement("span");
+			icon.className = "directory-list-icon";
+			icon.textContent = "📁";
+			icon.setAttribute("aria-hidden", "true");
+			const name = document.createElement("span");
+			name.className = "directory-list-name";
+			name.textContent = directory.name;
+			const arrow = document.createElement("span");
+			arrow.className = "directory-list-arrow";
+			arrow.textContent = "›";
+			arrow.setAttribute("aria-hidden", "true");
+			button.append(icon, name, arrow);
+			button.addEventListener("click", () => {
+				void loadDirectory(directory.id);
+			});
+			dom.directoryList.append(button);
+		}
+	}
+
+	async function loadDirectory(directoryId) {
+		setDirectoryBrowserBusy(true, "正在读取目录…");
+		dom.directoryList.setAttribute("aria-busy", "true");
+		try {
+			const query = new URLSearchParams({ directory_id: directoryId });
+			const response = await fetch(
+				`/local-workspace-browser/children?${query}`,
+				{ headers: { Accept: "application/json" } }
+			);
+			const payload = await parseLocalResponse(response);
+			directoryBrowserState.current = payload.directory;
+			renderDirectoryBreadcrumbs(payload.breadcrumbs || []);
+			renderDirectoryChildren(payload.children || []);
+			dom.directorySelection.textContent =
+				`当前目录：${payload.directory.name}`;
+			setDirectoryBrowserBusy(false);
+		} catch (error) {
+			directoryBrowserState.current = null;
+			dom.directoryList.replaceChildren();
+			setDirectoryBrowserBusy(false, `无法读取目录：${error.message}`);
+		} finally {
+			dom.directoryList.removeAttribute("aria-busy");
+		}
+	}
+
+	async function openDirectoryBrowser(session) {
+		if (dom.directoryDialog.open) return;
+		directoryBrowserState.sessionId = session.id;
+		directoryBrowserState.current = null;
+		dom.directoryBreadcrumbs.replaceChildren();
+		dom.directoryList.replaceChildren();
+		dom.directorySelection.textContent = "";
+		dom.directoryDialog.showModal();
+		setDirectoryBrowserBusy(true, "正在读取授权目录…");
+		try {
+			const response = await fetch("/local-workspace-browser/roots", {
+				headers: { Accept: "application/json" },
+			});
+			const payload = await parseLocalResponse(response);
+			const root = payload.roots?.[0];
+			if (!root) throw new Error("没有可浏览的授权目录");
+			await loadDirectory(root.id);
+		} catch (error) {
+			directoryBrowserState.current = null;
+			setDirectoryBrowserBusy(false, `无法打开目录浏览器：${error.message}`);
+		}
+	}
+
+	async function selectBrowserDirectory() {
+		const directory = directoryBrowserState.current;
+		const session = SessionStore.get(directoryBrowserState.sessionId);
+		if (!directory || !session || directoryBrowserState.busy) return;
+
+		setDirectoryBrowserBusy(true, "正在切换工作目录…");
+		try {
+			await ensureSessionWorkspace(session, { directoryId: directory.id });
+			directoryBrowserState.busy = false;
+			dom.directoryDialog.close();
+			directoryBrowserState.sessionId = null;
+			directoryBrowserState.current = null;
+			dom.selectWorkspaceBtn.focus();
+		} catch (error) {
+			setDirectoryBrowserBusy(false, `切换失败：${error.message}`);
 		}
 	}
 
@@ -1929,6 +2105,18 @@ import { render as renderMarkdown } from "./markdown.mjs";
 	dom.sendBtn.addEventListener("click", sendMessage);
 	dom.selectWorkspaceBtn.addEventListener("click", () => {
 		void selectSessionWorkspace();
+	});
+	dom.directoryDialogCloseBtn.addEventListener("click", closeDirectoryBrowser);
+	dom.directoryCancelBtn.addEventListener("click", closeDirectoryBrowser);
+	dom.directorySelectBtn.addEventListener("click", () => {
+		void selectBrowserDirectory();
+	});
+	dom.directoryDialog.addEventListener("cancel", (event) => {
+		if (directoryBrowserState.busy) event.preventDefault();
+		else {
+			directoryBrowserState.sessionId = null;
+			directoryBrowserState.current = null;
+		}
 	});
 
 	// 新建会话
