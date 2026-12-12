@@ -4,18 +4,24 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { app, BrowserWindow, dialog, ipcMain } from "electron";
 import {
+  DEFAULT_ALLOW_LAN_ACCESS,
+  DEFAULT_AGENT_BASE_URL,
   DEFAULT_MCP_READ_ONLY,
   DEFAULT_UI_PORT,
   loadSettings,
+  normalizeAgentBaseUrl,
   parseBoolean,
   parsePort,
-  resolveDirectoryPath
+  resolveDirectoryPath,
+  saveSettings as persistSettings,
+  validateSettings
 } from "../js/settings.mjs";
 
 const electronDir = path.dirname(fileURLToPath(import.meta.url));
-const isPackaged = app.isPackaged;
+const appRoot = app.getAppPath();
+const isPackaged = app.isPackaged && path.basename(appRoot) === "app.asar";
 const projectRoot = isPackaged ? process.resourcesPath : path.resolve(electronDir, "..");
-const preloadEntry = path.join(electronDir, "preload.mjs");
+const preloadEntry = path.join(electronDir, "preload.cjs");
 const runtimeDataRoot = process.env.YOUR_AGENT_RUNTIME_DATA ||
   (isPackaged ? null : path.join(projectRoot, ".electron-data"));
 
@@ -30,7 +36,6 @@ if (runtimeDataRoot) {
   app.setPath("userData", path.join(runtimeDataRoot, "user"));
 }
 
-const appRoot = app.getAppPath();
 const serviceEntry = path.join(appRoot, "js", "start.mjs");
 const mcpServerEntry = isPackaged
   ? path.join(
@@ -59,10 +64,15 @@ const settingsFile = process.env.YOUR_AGENT_SETTINGS_FILE ||
     : path.join(projectRoot, ".electron-data", "settings.json"));
 
 const savedSettings = loadSettings(settingsFile, {
+  agentBaseUrl: DEFAULT_AGENT_BASE_URL,
   mcpRoot: defaultMcpRoot,
   uiPort: DEFAULT_UI_PORT,
-  mcpReadOnly: DEFAULT_MCP_READ_ONLY
+  mcpReadOnly: DEFAULT_MCP_READ_ONLY,
+  allowLanAccess: DEFAULT_ALLOW_LAN_ACCESS
 });
+const agentBaseUrl = normalizeAgentBaseUrl(
+  process.env.AGENT_BASE_URL || savedSettings.agentBaseUrl
+);
 const mcpRoot = resolveDirectoryPath(process.env.MCP_ROOT || savedSettings.mcpRoot);
 if (isPackaged && mcpRoot === defaultMcpRoot) {
   mkdirSync(defaultMcpRoot, { recursive: true });
@@ -70,9 +80,29 @@ if (isPackaged && mcpRoot === defaultMcpRoot) {
 const uiPort = parsePort(process.env.UI_PORT, savedSettings.uiPort, "UI_PORT");
 const mcpReadOnly = parseBoolean(
   process.env.MCP_READ_ONLY,
-  savedSettings.mcpReadOnly
+  savedSettings.mcpReadOnly,
+  "MCP_READ_ONLY"
 );
-const uiUrl = `http://${process.env.UI_HOST || "127.0.0.1"}:${uiPort}`;
+const allowLanAccess = parseBoolean(
+  process.env.ALLOW_LAN_ACCESS,
+  savedSettings.allowLanAccess,
+  "ALLOW_LAN_ACCESS"
+);
+const serviceHost = process.env.UI_HOST ||
+  (allowLanAccess ? "0.0.0.0" : "127.0.0.1");
+const browserHost = serviceHost === "0.0.0.0"
+  ? "127.0.0.1"
+  : serviceHost === "::"
+    ? "[::1]"
+    : serviceHost;
+const uiUrl = `http://${browserHost}:${uiPort}`;
+const activeSettings = {
+  agentBaseUrl,
+  mcpRoot,
+  uiPort,
+  mcpReadOnly,
+  allowLanAccess
+};
 
 let mainWindow = null;
 let serviceProcess = null;
@@ -110,13 +140,22 @@ function startLocalService() {
     env: {
       ...process.env,
       ELECTRON_RUN_AS_NODE: "1",
+      AGENT_BASE_URL: agentBaseUrl,
       MCP_ROOT: mcpRoot,
       MCP_SERVER_ENTRY: mcpServerEntry,
       MCP_READ_ONLY: String(mcpReadOnly),
+      ALLOW_LAN_ACCESS: String(allowLanAccess),
+      UI_HOST: serviceHost,
       UI_PORT: String(uiPort),
       YOUR_AGENT_SETTINGS_FILE: settingsFile
     },
-    stdio: "inherit"
+    stdio: ["ignore", "inherit", "inherit", "ipc"]
+  });
+
+  serviceProcess.on("message", (message) => {
+    if (message?.type !== "app:restart" || quitting) return;
+    app.relaunch();
+    app.quit();
   });
 
   serviceProcess.once("error", (error) => {
@@ -193,6 +232,19 @@ if (!hasLock) {
       properties: ["openDirectory", "createDirectory"]
     });
     return result.canceled ? null : result.filePaths[0];
+  });
+
+  ipcMain.handle("settings:save", (event, input) => {
+    if (!mainWindow || event.sender !== mainWindow.webContents) {
+      throw new Error("Settings can only be changed from the desktop window");
+    }
+    const settings = validateSettings(input);
+    persistSettings(settingsFile, settings);
+    return {
+      settings,
+      restartRequired:
+        JSON.stringify(settings) !== JSON.stringify(activeSettings)
+    };
   });
 
   ipcMain.handle("app:restart", (event) => {

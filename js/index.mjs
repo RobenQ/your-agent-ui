@@ -3,8 +3,8 @@
  * 修复：工具调用气泡标题状态不实时更新（需刷新页面才变「已完成」）
  * ------------------------------------------------------------
  * 结构：
- *   1. CONFIG        配置（支持 URL 参数 / localStorage 覆盖）
- *   2. SessionStore  会话持久化（localStorage）
+ *   1. CONFIG        配置（本地服务统一管理）
+ *   2. SessionStore  会话持久化（Node sessions.json）
  *   3. state         运行时状态
  *   4. UI            渲染层（消息 / 会话列表 / 状态栏）
  *   5. Transport     SSE 传输层
@@ -19,89 +19,109 @@ import { render as renderMarkdown } from "./markdown.mjs";
 	// ==================== 1. 配置 ====================
 	const DEFAULT_CONFIG = {
 		baseUrl: "http://127.0.0.1:8090",
-		paths: {
-			sse: "/chat/invoke_stream",
-			sseResume: "/chat/resume_stream",
-			cancel: "/chat/{thread_id}/cancel",
-		},
 	};
-
-	/**
-	 * 解析最终配置：
-	 * 优先级：URL 参数 ?base=... > localStorage(agent_base_url) > 默认值
-	 */
-	function resolveConfig() {
-		const params = new URLSearchParams(location.search);
-		const base =
-			params.get("base") ||
-			localStorage.getItem("agent_base_url") ||
-			DEFAULT_CONFIG.baseUrl;
-		const p = DEFAULT_CONFIG.paths;
-		return {
-			sseUrl: base + p.sse,
-			sseResumeUrl: base + p.sseResume,
-			cancelUrl(threadId) {
-				return base + p.cancel.replace(
-					"{thread_id}",
-					encodeURIComponent(threadId)
-				);
-			},
-		};
-	}
-
-	const CONFIG = resolveConfig();
+	const CLIENT_ID =
+		typeof crypto.randomUUID === "function"
+			? crypto.randomUUID()
+			: "client-" + Date.now() + "-" + Math.random().toString(36).slice(2, 10);
 
 	// ==================== 2. 会话持久化 ====================
 	const STORAGE_KEY = "agent_chat_sessions";
-	const MAX_SESSIONS = 15;
-	const MAX_MESSAGES = 200;
+	const MAX_SESSIONS = 100;
+	const MAX_MESSAGES = 1000;
 	const MAX_INPUT_LINES = 8;
 
 	const SessionStore = {
-		loadAll() {
+		sessions: [],
+		writeQueue: Promise.resolve(),
+
+		async initialize() {
+			const response = await fetch("/local-sessions", {
+				headers: { Accept: "application/json" },
+			});
+			const payload = await parseLocalResponse(response);
+			this.sessions = Array.isArray(payload.sessions) ? payload.sessions : [];
+
+			const legacy = this.readLegacySessions();
+			if (legacy.length > 0) {
+				const importResponse = await fetch("/local-sessions", {
+					method: "POST",
+					headers: {
+						Accept: "application/json",
+						"Content-Type": "application/json",
+					},
+					body: JSON.stringify({ sessions: legacy }),
+				});
+				const imported = await parseLocalResponse(importResponse);
+				this.sessions = Array.isArray(imported.sessions) ? imported.sessions : [];
+			}
+			localStorage.removeItem(STORAGE_KEY);
+			this.sortAndTrim();
+		},
+
+		readLegacySessions() {
 			try {
 				const raw = localStorage.getItem(STORAGE_KEY);
 				const list = raw ? JSON.parse(raw) : [];
-				return Array.isArray(list)
-					? list.sort((a, b) => b.updatedAt - a.updatedAt)
-					: [];
-			} catch (e) {
-				console.warn("读取会话失败，已重置", e);
+				return Array.isArray(list) ? list : [];
+			} catch (error) {
+				console.warn("忽略无法迁移的旧会话", error);
 				return [];
 			}
 		},
 
-		saveAll(list) {
-			try {
-				localStorage.setItem(STORAGE_KEY, JSON.stringify(list));
-			} catch (e) {
-				if (e.name === "QuotaExceededError") {
-					// list 已按 updatedAt 降序，保留最新的一半
-					const trimmed = list.slice(0, Math.max(1, Math.floor(list.length / 2)));
-					try {
-						localStorage.setItem(STORAGE_KEY, JSON.stringify(trimmed));
-						console.warn("localStorage 超限，已裁剪旧会话");
-					} catch (e2) {
-						console.error("localStorage 写入失败", e2);
-					}
-				} else {
-					console.error("localStorage 写入失败", e);
-				}
+		sortAndTrim() {
+			this.sessions.sort((a, b) => b.updatedAt - a.updatedAt);
+			if (this.sessions.length > MAX_SESSIONS) {
+				this.sessions = this.sessions.slice(0, MAX_SESSIONS);
 			}
 		},
 
-		create() {
+		loadAll() {
+			this.sortAndTrim();
+			return this.sessions;
+		},
+
+		enqueue(operation, propagateError = false) {
+			const task = this.writeQueue.then(operation);
+			this.writeQueue = task.catch((error) => {
+				console.error("会话持久化失败", error);
+			});
+			return propagateError ? task : this.writeQueue;
+		},
+
+		persist(session, propagateError = false) {
+			const snapshot = JSON.parse(JSON.stringify(session));
+			return this.enqueue(async () => {
+				const response = await fetch("/local-sessions", {
+					method: "PUT",
+					headers: {
+						Accept: "application/json",
+						"Content-Type": "application/json",
+					},
+					body: JSON.stringify({
+						session: snapshot,
+						expectedRevision: snapshot.revision || 0,
+						clientId: CLIENT_ID,
+					}),
+				});
+				const payload = await parseLocalResponse(response);
+				this.applyRemote(payload.session);
+			}, propagateError);
+		},
+
+		async create() {
 			const session = {
 				id: "session-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
 				title: "新会话",
 				messages: [],
 				workspaceRoot: null,
 				updatedAt: Date.now(),
+				revision: 0,
 			};
-			let list = this.loadAll();
-			list.unshift(session);
-			if (list.length > MAX_SESSIONS) list = list.slice(0, MAX_SESSIONS);
-			this.saveAll(list);
+			this.sessions.unshift(session);
+			this.sortAndTrim();
+			await this.persist(session, true);
 			return session;
 		},
 
@@ -110,15 +130,12 @@ import { render as renderMarkdown } from "./markdown.mjs";
 			if (session.messages.length > MAX_MESSAGES) {
 				session.messages = session.messages.slice(-MAX_MESSAGES);
 			}
-			let list = this.loadAll();
-			const idx = list.findIndex((s) => s.id === session.id);
+			const idx = this.sessions.findIndex((s) => s.id === session.id);
 			session.updatedAt = Date.now();
-			if (idx >= 0) list[idx] = session;
-			else list.unshift(session);
-
-			list.sort((a, b) => b.updatedAt - a.updatedAt);
-			if (list.length > MAX_SESSIONS) list = list.slice(0, MAX_SESSIONS);
-			this.saveAll(list);
+			if (idx >= 0) this.sessions[idx] = session;
+			else this.sessions.unshift(session);
+			this.sortAndTrim();
+			return this.persist(session);
 		},
 
 		get(sessionId) {
@@ -126,31 +143,85 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		},
 
 		/** 删除指定会话，返回删除后的列表 */
-		remove(sessionId) {
-			let list = this.loadAll().filter((s) => s.id !== sessionId);
-			this.saveAll(list);
-			return list;
+		async remove(sessionId) {
+			const target = this.get(sessionId);
+			this.sessions = this.sessions.filter((s) => s.id !== sessionId);
+			await this.enqueue(async () => {
+				const query = new URLSearchParams({
+					session_id: sessionId,
+					client_id: CLIENT_ID,
+				});
+				if (target) query.set("expected_revision", String(target.revision || 0));
+				const response = await fetch(
+					`/local-sessions?${query}`,
+					{ method: "DELETE", headers: { Accept: "application/json" } }
+				);
+				await parseLocalResponse(response);
+			}, true);
+			return this.loadAll();
+		},
+
+		patch(sessionId, changes) {
+			return this.enqueue(async () => {
+				const target = this.get(sessionId);
+				if (!target) throw new Error("会话不存在");
+				const response = await fetch("/local-sessions", {
+					method: "PATCH",
+					headers: {
+						Accept: "application/json",
+						"Content-Type": "application/json",
+					},
+					body: JSON.stringify({
+						sessionId,
+						changes,
+						expectedRevision: target.revision || 0,
+						clientId: CLIENT_ID,
+					}),
+				});
+				const payload = await parseLocalResponse(response);
+				this.applyRemote(payload.session);
+			});
+		},
+
+		applyRemote(session) {
+			if (!session?.id) return null;
+			const existing = this.sessions.find((item) => item.id === session.id);
+			if (existing) Object.assign(existing, session);
+			else this.sessions.push(session);
+			this.sortAndTrim();
+			return existing || session;
+		},
+
+		reset(sessions) {
+			const currentById = new Map(this.sessions.map((session) => [session.id, session]));
+			this.sessions = (Array.isArray(sessions) ? sessions : []).map((session) => {
+				const existing = currentById.get(session.id);
+				if (existing) {
+					Object.assign(existing, session);
+					return existing;
+				}
+				return session;
+			});
+			this.sortAndTrim();
 		},
 
 		/** 重命名会话，返回是否成功 */
 		rename(sessionId, title) {
 			const name = String(title || "").trim();
 			if (!name) return false;
-			let list = this.loadAll();
-			const target = list.find((s) => s.id === sessionId);
+			const target = this.sessions.find((s) => s.id === sessionId);
 			if (!target) return false;
 			target.title = name.slice(0, 50);
 			// 重命名不改变排序时间，保持列表位置稳定
-			this.saveAll(list);
+			void this.patch(sessionId, { title: target.title });
 			return true;
 		},
 
 		setWorkspace(sessionId, workspaceRoot) {
-			const list = this.loadAll();
-			const target = list.find((s) => s.id === sessionId);
+			const target = this.sessions.find((s) => s.id === sessionId);
 			if (!target) return false;
 			target.workspaceRoot = workspaceRoot || null;
-			this.saveAll(list);
+			void this.patch(sessionId, { workspaceRoot: target.workspaceRoot });
 			return true;
 		},
 	};
@@ -160,6 +231,9 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		currentSession: null,
 		runs: new Map(),
 		view: "chat",
+		eventSource: null,
+		settingsWritable: false,
+		mobileSidebarOpen: false,
 	};
 
 	// ==================== 4. UI 层 ====================
@@ -170,21 +244,54 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		sessionListEl: document.getElementById("sessionList"),
 		chatPage: document.getElementById("chatPage"),
 		selectWorkspaceBtn: document.getElementById("selectWorkspaceBtn"),
+		sidebar: document.querySelector(".sidebar"),
+		sidebarBackdrop: document.getElementById("sidebarBackdrop"),
+		mobileMenuBtn: document.getElementById("mobileMenuBtn"),
+		mobileSidebarCloseBtn: document.getElementById("mobileSidebarCloseBtn"),
 		settingsPage: document.getElementById("settingsPage"),
 		settingsBtn: document.getElementById("settingsBtn"),
 		settingsForm: document.getElementById("settingsForm"),
 		settingsFeedback: document.getElementById("settingsFeedback"),
+		agentBaseUrlInput: document.getElementById("agentBaseUrlInput"),
 		mcpRootInput: document.getElementById("mcpRootInput"),
 		uiPortInput: document.getElementById("uiPortInput"),
 		modifyWorkspaceFilesInput: document.getElementById("modifyWorkspaceFilesInput"),
+		allowLanAccessInput: document.getElementById("allowLanAccessInput"),
 		selectMcpRootBtn: document.getElementById("selectMcpRootBtn"),
 		reloadSettingsBtn: document.getElementById("reloadSettingsBtn"),
 		saveRestartBtn: document.getElementById("saveRestartBtn"),
 		saveSettingsBtn: document.getElementById("saveSettingsBtn"),
 	};
 	const desktopBridge = window.desktopApp;
+	const mobileLayout = window.matchMedia("(max-width: 760px)");
+	state.settingsWritable =
+		typeof desktopBridge?.saveSettings === "function";
+
+	function setMobileSidebarOpen(open, { restoreFocus = false } = {}) {
+		const isOpen = mobileLayout.matches && Boolean(open);
+		state.mobileSidebarOpen = isOpen;
+		dom.sidebar.classList.toggle("mobile-open", isOpen);
+		dom.sidebarBackdrop.hidden = !isOpen;
+		dom.mobileMenuBtn.setAttribute("aria-expanded", String(isOpen));
+		dom.mobileMenuBtn.setAttribute(
+			"aria-label",
+			isOpen ? "收起会话列表" : "打开会话列表"
+		);
+		document.body.classList.toggle("sidebar-open", isOpen);
+		dom.sidebar.inert = mobileLayout.matches && !isOpen;
+		dom.sidebar.setAttribute(
+			"aria-hidden",
+			String(mobileLayout.matches && !isOpen)
+		);
+		if (isOpen) {
+			document.getElementById("newSessionBtn")?.focus();
+		} else if (restoreFocus && mobileLayout.matches) {
+			dom.mobileMenuBtn.focus();
+		}
+	}
 
 	function setView(view, { renderList = true } = {}) {
+		setMobileSidebarOpen(false);
 		state.view = view;
 		dom.chatPage.hidden = view !== "chat";
 		dom.settingsPage.hidden = view !== "settings";
@@ -208,10 +315,16 @@ import { render as renderMarkdown } from "./markdown.mjs";
 
 	function setSettingsBusy(busy) {
 		[
+			dom.agentBaseUrlInput,
 			dom.mcpRootInput,
 			dom.uiPortInput,
 			dom.modifyWorkspaceFilesInput,
+			dom.allowLanAccessInput,
 			dom.selectMcpRootBtn,
+		].forEach((element) => {
+			if (element) element.disabled = busy || !state.settingsWritable;
+		});
+		[
 			dom.reloadSettingsBtn,
 			dom.saveRestartBtn,
 			dom.saveSettingsBtn,
@@ -219,6 +332,12 @@ import { render as renderMarkdown } from "./markdown.mjs";
 			if (element) element.disabled = busy;
 		});
 		dom.settingsForm.setAttribute("aria-busy", String(busy));
+	}
+
+	function applySettingsAccess() {
+		dom.saveRestartBtn.hidden = !state.settingsWritable;
+		dom.saveSettingsBtn.hidden = !state.settingsWritable;
+		setSettingsBusy(false);
 	}
 
 	async function parseSettingsResponse(response) {
@@ -272,8 +391,9 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		});
 		const payload = await parseLocalResponse(response);
 		const resolvedRoot = payload.workspace?.workspaceRoot || null;
+		const workspaceChanged = session.workspaceRoot !== resolvedRoot;
 		session.workspaceRoot = resolvedRoot;
-		SessionStore.setWorkspace(session.id, resolvedRoot);
+		if (workspaceChanged) SessionStore.setWorkspace(session.id, resolvedRoot);
 		if (state.currentSession?.id === session.id) {
 			state.currentSession.workspaceRoot = resolvedRoot;
 			setWorkspaceStatus(resolvedRoot);
@@ -335,9 +455,11 @@ import { render as renderMarkdown } from "./markdown.mjs";
 	}
 
 	function applySettingsToForm(settings) {
+		dom.agentBaseUrlInput.value = settings.agentBaseUrl || "";
 		dom.mcpRootInput.value = settings.mcpRoot || "";
 		dom.uiPortInput.value = settings.uiPort || "";
 		dom.modifyWorkspaceFilesInput.checked = settings.mcpReadOnly === false;
+		dom.allowLanAccessInput.checked = settings.allowLanAccess === true;
 	}
 
 	async function loadSettingsForm() {
@@ -350,12 +472,16 @@ import { render as renderMarkdown } from "./markdown.mjs";
 			const payload = await parseSettingsResponse(response);
 			applySettingsToForm(payload.settings);
 
-			const hasPendingChanges =
-				JSON.stringify(payload.settings) !== JSON.stringify(payload.active);
-			setSettingsFeedback(
-				hasPendingChanges ? "已保存的配置将在重启后生效。" : "当前配置已生效。",
-				hasPendingChanges ? "" : "success"
-			);
+			if (!state.settingsWritable) {
+				setSettingsFeedback("Web 端仅支持查看配置，请在桌面端修改。");
+			} else {
+				const hasPendingChanges =
+					JSON.stringify(payload.settings) !== JSON.stringify(payload.active);
+				setSettingsFeedback(
+					hasPendingChanges ? "已保存的配置将在重启后生效。" : "当前配置已生效。",
+					hasPendingChanges ? "" : "success"
+				);
+			}
 		} catch (error) {
 			setSettingsFeedback(error.message, "error");
 		} finally {
@@ -371,29 +497,27 @@ import { render as renderMarkdown } from "./markdown.mjs";
 	function readSettingsForm() {
 		if (!dom.settingsForm.reportValidity()) return null;
 		const settings = {
+			agentBaseUrl: dom.agentBaseUrlInput.value.trim(),
 			mcpRoot: dom.mcpRootInput.value.trim(),
 			uiPort: Number(dom.uiPortInput.value),
 			mcpReadOnly: !dom.modifyWorkspaceFilesInput.checked,
+			allowLanAccess: dom.allowLanAccessInput.checked,
 		};
 		return settings;
 	}
 
 	async function saveSettings({ restart = false } = {}) {
+		if (!state.settingsWritable) {
+			setSettingsFeedback("Web 端不允许修改配置。", "error");
+			return;
+		}
 		const settings = readSettingsForm();
 		if (!settings) return;
 
 		setSettingsBusy(true);
 		setSettingsFeedback("正在保存配置…");
 		try {
-			const response = await fetch("/local-settings", {
-				method: "PUT",
-				headers: {
-					Accept: "application/json",
-					"Content-Type": "application/json",
-				},
-				body: JSON.stringify(settings),
-			});
-			await parseSettingsResponse(response);
+			await desktopBridge.saveSettings(settings);
 			setSettingsFeedback(
 				restart ? "配置已保存，正在重启…" : "配置已保存，重启应用后生效。",
 				"success"
@@ -1072,7 +1196,7 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		}
 
 		const wasCurrent = state.currentSession?.id === sessionId;
-		const list = SessionStore.remove(sessionId);
+		const list = await SessionStore.remove(sessionId);
 
 		if (wasCurrent) {
 			if (list.length > 0) {
@@ -1080,7 +1204,7 @@ import { render as renderMarkdown } from "./markdown.mjs";
 				switchSession(list[0].id);
 			} else {
 				// 没有会话了，新建一个
-				const s = SessionStore.create();
+				const s = await SessionStore.create();
 				state.currentSession = s;
 				dom.chatContainer.innerHTML = "";
 				renderSessionList();
@@ -1315,75 +1439,6 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		}
 	}
 
-	/**
-	 * 消费 SSE 流。
-	 * 兼容：`data:` 有无空格、多行 data、`[DONE]` 结束标记。
-	 * @returns {Promise<object|null>} 第一个 interrupt 事件
-	 */
-	async function consumeSSE(url, body, agentDiv, ctx) {
-		const abortController = new AbortController();
-		ctx.run.abortController = abortController;
-		const interrupts = [];
-
-		const response = await fetch(url, {
-			method: "POST",
-			headers: {
-				"Content-Type": "application/json",
-				Accept: "text/event-stream",
-			},
-			body: JSON.stringify(body),
-			signal: abortController.signal,
-		});
-		if (!response.ok) throw new Error(`HTTP ${response.status}`);
-
-		const reader = response.body.getReader();
-		const decoder = new TextDecoder();
-		let buffer = "";
-
-		const processLine = (line) => {
-			if (!line.startsWith("data:")) return;
-			const raw = line.slice(5).trim();
-			if (!raw || raw === "[DONE]") return;
-			let data;
-			try {
-				data = JSON.parse(raw);
-			} catch (e) {
-				console.warn("SSE 解析失败:", raw, e);
-				return;
-			}
-			// 事件处理也需保护：单个事件异常不能中断整个流
-			try {
-				if (data.type === "interrupt") {
-					const kind = data.interrupt?.kind;
-					if (kind === "tool_approval" || kind === "external_tool") {
-						interrupts.push(data);
-					} else {
-						console.debug(
-							"[agent-ui] 忽略不支持的中断:",
-							kind || "unknown"
-						);
-					}
-				} else {
-					handleEvent(data, agentDiv, ctx);
-				}
-			} catch (e) {
-				console.error("事件处理失败:", data, e);
-			}
-		};
-
-		while (true) {
-			const { done, value } = await reader.read();
-			if (done) break;
-			buffer += decoder.decode(value, { stream: true });
-			const lines = buffer.split("\n");
-			buffer = lines.pop() || "";
-			for (const line of lines) processLine(line);
-		}
-		if (buffer) processLine(buffer);
-
-		return interrupts.length > 0 ? interrupts[0] : null;
-	}
-
 	/** 创建带光标 + 节点 loading 转圈的 agent 气泡 */
 	function createAgentBubble(container = dom.chatContainer) {
 		const div = addMessage("agent", "", {
@@ -1397,248 +1452,210 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		return { div, cursor };
 	}
 
-	async function sendBySSE(message, agentDiv, ctx) {
-		return consumeSSE(
-			CONFIG.sseUrl,
-			{
-				message,
-				thread_id: ctx.session.id,
-				tools: ctx.tools,
-			},
-			agentDiv,
-			ctx
-		);
-	}
-
 	/** 开启新一轮（一次 invoke_stream / resume_stream）：重置工具组与 turnId */
-	function beginTurn(ctx) {
-		ctx.toolGroup = null;
-		ctx.toolBubbles = {};
-		ctx.turnId =
-			"turn-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8);
+	function finalizeLivePhase(run) {
+		const ctx = run?.ctx;
+		if (!ctx) return;
+		ctx.cursor?.remove();
+		setNodeLoading(ctx.agentDiv, false);
+		finalizeReasoning(ctx.agentDiv);
+		finalizeToolGroup(ctx);
+		renderAgentMarkdown(ctx.agentDiv);
+		run.ctx = null;
 	}
 
-	async function resumeBySSE(interruptInfo, answer, ctx) {
-		const { div, cursor } = createAgentBubble(ctx.container);
-		beginTurn(ctx);
-		ctx.agentDiv = div;
-		try {
-			const body = {
-				thread_id: ctx.session.id,
-				resume: answer,
-				tools: ctx.tools,
+	function ensureLiveRun(info) {
+		if (!info?.sessionId || !info.runId) return null;
+		let run = state.runs.get(info.sessionId);
+		if (run && run.runId !== info.runId) {
+			finalizeLivePhase(run);
+			state.runs.delete(info.sessionId);
+			run = null;
+		}
+		if (!run) {
+			const container = document.createElement("div");
+			container.className = "stream-turn";
+			run = {
+				runId: info.runId,
+				sessionId: info.sessionId,
+				container,
+				ctx: null,
+				status: info.status || "running",
+				stopRequested: false,
+				approvalDiv: null,
 			};
-			if (interruptInfo?.interrupt?.id) {
-				body.interrupt_id = interruptInfo.interrupt.id;
-			}
-			return await consumeSSE(CONFIG.sseResumeUrl, body, div, ctx);
-		} finally {
-			cursor.remove();
-			setNodeLoading(div, false);
-			finalizeReasoning(div);
-			// 恢复阶段产生的 agent 内容也记入本轮，避免刷新后丢失
-			const text = div.querySelector(".content")?.textContent || "";
-			const reasoning =
-				div.querySelector(".reasoning-content")?.textContent || "";
-			if (text || reasoning) {
-				ctx.extraMsgs.push({
-					role: "agent",
-					content: text,
-					reasoning,
-					node: ctx.node || "agent",
-				});
-			}
-			renderAgentMarkdown(div);
+			state.runs.set(info.sessionId, run);
+		}
+		run.status = info.status || run.status;
+		if (
+			state.currentSession?.id === info.sessionId &&
+			run.container.parentNode !== dom.chatContainer
+		) {
+			dom.chatContainer.appendChild(run.container);
+			scrollToBottom();
+		}
+		refreshComposerState();
+		return run;
+	}
+
+	function ensureLivePhase(info) {
+		const run = ensureLiveRun(info);
+		if (!run) return null;
+		const turnId = info.turnId || info.phase?.turnId;
+		if (run.ctx?.turnId === turnId) return run.ctx;
+		finalizeLivePhase(run);
+		const { div, cursor } = createAgentBubble(run.container);
+		run.ctx = {
+			node: null,
+			extraMsgs: [],
+			toolBubbles: {},
+			toolGroup: null,
+			container: run.container,
+			session: SessionStore.get(run.sessionId),
+			run,
+			agentDiv: div,
+			cursor,
+			turnId,
+		};
+		return run.ctx;
+	}
+
+	function restoreLivePhase(runInfo) {
+		if (!runInfo?.phase?.turnId) return;
+		const ctx = ensureLivePhase(runInfo);
+		if (runInfo.phase.node) {
+			handleEvent({ type: "node", name: runInfo.phase.node }, ctx.agentDiv, ctx);
+		}
+		if (runInfo.phase.reasoning) {
+			handleEvent(
+				{ type: "reasoning", content: runInfo.phase.reasoning },
+				ctx.agentDiv,
+				ctx
+			);
+		}
+		if (runInfo.phase.content) {
+			handleEvent(
+				{ type: "token", content: runInfo.phase.content },
+				ctx.agentDiv,
+				ctx
+			);
 		}
 	}
 
 	// ==================== 6. 中断审批 + 主流程 ====================
-	function waitForInterruptApproval(interruptInfo, ctx) {
-		return new Promise((resolve, reject) => {
-			const interrupt = interruptInfo?.interrupt;
-			if (interrupt?.kind !== "tool_approval") {
-				reject(new Error(`不支持的中断类型：${interrupt?.kind || "unknown"}`));
-				return;
-			}
+	function renderInterruptApproval(interruptInfo, run) {
+		const interrupt = interruptInfo?.interrupt;
+		if (interrupt?.kind !== "tool_approval" || run.approvalDiv) return;
 
-			const display = interrupt.message || "即将调用工具，请确认是否继续。";
-			const toolNames = Array.isArray(interrupt.data?.tool_names)
-				? interrupt.data.tool_names.filter((name) => typeof name === "string")
+		const display = interrupt.message || "即将调用工具，请确认是否继续。";
+		const toolNames = Array.isArray(interrupt.data?.tool_names)
+			? interrupt.data.tool_names.filter((name) => typeof name === "string")
+			: [];
+		const configuredOptions =
+			interrupt.response?.type === "choice" &&
+			Array.isArray(interrupt.response.options)
+				? interrupt.response.options.filter(
+						(option) => option && typeof option.value === "string"
+					)
 				: [];
-			const configuredOptions =
-				interrupt.response?.type === "choice" &&
-				Array.isArray(interrupt.response.options)
-					? interrupt.response.options.filter(
-							(option) => option && typeof option.value === "string"
-						)
-					: [];
-			const options = configuredOptions.length > 0
-				? configuredOptions
-				: [
-						{ value: "y", label: "允许" },
-						{ value: "n", label: "拒绝" },
-					];
+		const options = configuredOptions.length > 0
+			? configuredOptions
+			: [
+					{ value: "y", label: "允许" },
+					{ value: "n", label: "拒绝" },
+				];
 
-			const div = document.createElement("div");
-			div.className = "message interrupt";
-			div.innerHTML = `
+		const div = document.createElement("div");
+		div.className = "message interrupt";
+		div.innerHTML = `
         <div><strong>需要审批</strong></div>
         <div class="interrupt-message"></div>
         <div class="interrupt-tools" hidden></div>
         <div class="actions"></div>
       `;
-			div.querySelector(".interrupt-message").textContent = display;
-			const toolsElement = div.querySelector(".interrupt-tools");
-			if (toolNames.length > 0) {
-				toolsElement.hidden = false;
-				toolsElement.textContent = `工具：${toolNames.join("、")}`;
-			}
-			const actions = div.querySelector(".actions");
-			options.forEach((option) => {
-				const button = document.createElement("button");
-				button.className =
-					option.value === "y"
-						? "approve"
-						: option.value === "n"
-							? "reject"
-							: "";
-				button.textContent = option.label || option.value;
-				button.onclick = () =>
-					finish(option.value, `已选择：${option.label || option.value}`);
-				actions.appendChild(button);
-			});
-			ctx.container.appendChild(div);
-			scrollToBottom();
-
-			let settled = false;
-			const finish = (answer, label, cancelled = false) => {
-				if (settled) return;
-				settled = true;
-				ctx.run.cancelWait = null;
-				const actionElement = div.querySelector(".actions");
-				if (actionElement) actionElement.remove();
-
-				const result = document.createElement("div");
-				result.style.cssText = "margin-top:6px;font-size:13px;font-weight:600;";
-				result.textContent = label;
-				div.appendChild(result);
-
-				// 审批记录写入会话（作为 interrupt 类型，便于重放）
-				if (ctx.session) {
-					ctx.session.messages.push({
-						role: "interrupt",
-						content: display,
-						result: label,
+		div.querySelector(".interrupt-message").textContent = display;
+		const toolsElement = div.querySelector(".interrupt-tools");
+		if (toolNames.length > 0) {
+			toolsElement.hidden = false;
+			toolsElement.textContent = `工具：${toolNames.join("、")}`;
+		}
+		const actions = div.querySelector(".actions");
+		options.forEach((option) => {
+			const button = document.createElement("button");
+			button.className =
+				option.value === "y"
+					? "approve"
+					: option.value === "n"
+						? "reject"
+						: "";
+			button.textContent = option.label || option.value;
+			button.onclick = async () => {
+				actions.querySelectorAll("button").forEach((item) => {
+					item.disabled = true;
+				});
+				try {
+					const response = await fetch("/local-chat/resume", {
+						method: "POST",
+						headers: {
+							Accept: "application/json",
+							"Content-Type": "application/json",
+						},
+						body: JSON.stringify({
+							sessionId: run.sessionId,
+							runId: run.runId,
+							interruptId: interrupt.id || null,
+							answer: option.value,
+							clientId: CLIENT_ID,
+						}),
 					});
-					SessionStore.update(ctx.session);
-					renderSessionList();
-				}
-				if (cancelled) {
-					reject(new DOMException("会话已停止", "AbortError"));
-				} else {
-					resolve(answer);
+					await parseLocalResponse(response);
+				} catch (error) {
+					actions.querySelectorAll("button").forEach((item) => {
+						item.disabled = false;
+					});
+					alert(`恢复会话失败：${error.message}`);
 				}
 			};
-
-			ctx.run.cancelWait = () => finish(null, "已停止", true);
+			actions.appendChild(button);
 		});
+		run.container.appendChild(div);
+		run.approvalDiv = div;
+		scrollToBottom();
 	}
 
-	async function executeExternalToolInterrupt(interruptInfo, ctx) {
-		const interrupt = interruptInfo?.interrupt;
-		const toolCall = interrupt?.data?.tool_call;
-		const toolCallId =
-			typeof toolCall?.id === "string" && toolCall.id
-				? toolCall.id
-				: null;
-		const toolName =
-			typeof toolCall?.name === "string" && toolCall.name
-				? toolCall.name
-				: null;
-		const toolArgs =
-			toolCall?.args &&
-			typeof toolCall.args === "object" &&
-			!Array.isArray(toolCall.args)
-				? toolCall.args
-				: {};
-
-		if (interrupt?.kind !== "external_tool") {
-			throw new Error(`不支持的中断类型：${interrupt?.kind || "unknown"}`);
-		}
-
-		const resultPayload = {
-			type: "tool_result",
-			tool_call_id: toolCallId,
-			name: toolName,
-			is_error: false,
-			result: null,
-		};
-
-		if (!toolCallId || !toolName) {
-			resultPayload.is_error = true;
-			resultPayload.error = {
-				message: "external_tool 中断缺少有效的 tool_call.id 或 tool_call.name",
-			};
-			return JSON.stringify(resultPayload);
-		}
-
-		try {
-			const result = await callLocalMcpTool(
-				ctx.session.id,
-				toolName,
-				toolArgs
-			);
-			resultPayload.result = result;
-			resultPayload.is_error = result?.isError === true;
-		} catch (error) {
-			resultPayload.is_error = true;
-			resultPayload.error = { message: error.message };
-		}
-
-		return JSON.stringify(resultPayload);
-	}
-
-	/**
-	 * 核心循环：首次请求 → 处理中断 → 恢复 → 循环。
-	 * @param {(ctx) => Promise<object|null>} initialFn
-	 * @param {(interrupt, answer, ctx) => Promise<object|null>} resumeFn
-	 * @param {object} ctx
-	 */
-	async function runStreamAndHandleInterrupts(initialFn, resumeFn, ctx) {
-		let fn = initialFn;
-		while (true) {
-			const interruptInfo = await fn(ctx);
-			if (!interruptInfo) break;
-			const kind = interruptInfo.interrupt?.kind;
-			let answer;
-			if (kind === "tool_approval") {
-				answer = await waitForInterruptApproval(interruptInfo, ctx);
-			} else if (kind === "external_tool") {
-				answer = await executeExternalToolInterrupt(interruptInfo, ctx);
-			} else {
-				break;
-			}
-			fn = (c) => resumeFn(interruptInfo, answer, c);
-		}
+	function resolveInterruptApproval(run, label) {
+		const div = run?.approvalDiv;
+		if (!div) return;
+		div.querySelector(".actions")?.remove();
+		const result = document.createElement("div");
+		result.style.cssText = "margin-top:6px;font-size:13px;font-weight:600;";
+		result.textContent = label;
+		div.appendChild(result);
+		run.approvalDiv = null;
 	}
 
 	async function stopRun(run) {
 		if (!run || run.stopRequested) return;
 		run.stopRequested = true;
 		refreshComposerState();
-		run.cancelWait?.();
 
 		try {
-			const response = await fetch(CONFIG.cancelUrl(run.sessionId), {
+			const response = await fetch("/local-chat/cancel", {
 				method: "POST",
+				headers: {
+					Accept: "application/json",
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({
+					sessionId: run.sessionId,
+					runId: run.runId,
+				}),
 			});
-			if (!response.ok) {
-				throw new Error(`HTTP ${response.status}`);
-			}
+			await parseLocalResponse(response);
 		} catch (err) {
-			console.warn("服务端取消请求失败，已关闭本地流", err);
-		} finally {
-			run.abortController?.abort();
+			run.stopRequested = false;
+			refreshComposerState();
+			console.warn("停止会话失败", err);
 		}
 	}
 
@@ -1646,28 +1663,6 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		ctx.node = "已停止";
 		const nameEl = agentDiv.querySelector(".node-tag .node-name");
 		if (nameEl) nameEl.textContent = "已停止";
-	}
-
-	/** 把本轮产生的 agent 内容 + tool 消息写入发起请求时所属的会话。 */
-	function persistTurn(agentDiv, ctx, targetSession = state.currentSession) {
-		if (!targetSession) return;
-		const content = agentDiv.querySelector(".content")?.textContent || "";
-		const reasoning =
-			agentDiv.querySelector(".reasoning-content")?.textContent || "";
-		const msgs = targetSession.messages;
-
-		// 先写本轮附加消息（tool / 恢复阶段的 agent），再写主 agent 最终内容
-		ctx.extraMsgs.forEach((m) => msgs.push(m));
-		if (content || reasoning) {
-			msgs.push({
-				role: "agent",
-				content,
-				reasoning,
-				node: ctx.node || "agent",
-			});
-		}
-		SessionStore.update(targetSession);
-		renderSessionList();
 	}
 
 	function toAgentTool(tool) {
@@ -1715,6 +1710,150 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		return (await parseLocalResponse(response)).result;
 	}
 
+	function applySessionEvent(session) {
+		const applied = SessionStore.applyRemote(session);
+		if (!applied) return;
+		renderSessionList();
+		if (
+			state.currentSession?.id === applied.id &&
+			!state.runs.has(applied.id)
+		) {
+			switchSession(applied.id);
+		}
+	}
+
+	async function applySessionDeleted(sessionId) {
+		const wasCurrent = state.currentSession?.id === sessionId;
+		SessionStore.sessions = SessionStore.sessions.filter(
+			(session) => session.id !== sessionId
+		);
+		if (!wasCurrent) {
+			renderSessionList();
+			return;
+		}
+		const next = SessionStore.loadAll()[0];
+		if (next) {
+			switchSession(next.id);
+			return;
+		}
+		const created = await SessionStore.create();
+		state.currentSession = created;
+		dom.chatContainer.innerHTML = "";
+		renderSessionList();
+		void refreshSessionWorkspace(created);
+	}
+
+	function handleRealtimeEvent(envelope) {
+		const type = envelope?.type;
+		const data = envelope?.data;
+		if (!type) return;
+
+		switch (type) {
+			case "sync.ready": {
+				for (const run of state.runs.values()) {
+					finalizeLivePhase(run);
+					run.container.remove();
+				}
+				state.runs.clear();
+				SessionStore.reset(data?.sessions);
+				(data?.runs || []).forEach((runInfo) => {
+					ensureLiveRun(runInfo);
+					restoreLivePhase(runInfo);
+					if (runInfo.status === "waiting" && runInfo.interrupt) {
+						const run = state.runs.get(runInfo.sessionId);
+						finalizeLivePhase(run);
+						renderInterruptApproval(runInfo.interrupt, run);
+					}
+				});
+				const currentId = state.currentSession?.id;
+				const current = currentId ? SessionStore.get(currentId) : null;
+				if (current) switchSession(current.id);
+				else if (SessionStore.loadAll()[0]) switchSession(SessionStore.loadAll()[0].id);
+				renderSessionList();
+				refreshComposerState();
+				break;
+			}
+			case "sessions.reset":
+				if (data?.sourceClientId === CLIENT_ID) break;
+				SessionStore.reset(data?.sessions);
+				renderSessionList();
+				break;
+			case "session.updated":
+				if (data?.sourceClientId === CLIENT_ID) break;
+				applySessionEvent(data?.session);
+				break;
+			case "session.deleted":
+				if (data?.sourceClientId === CLIENT_ID) break;
+				void applySessionDeleted(data?.sessionId);
+				break;
+			case "run.started":
+				ensureLiveRun(data);
+				break;
+			case "run.phase_started":
+				ensureLivePhase(data);
+				break;
+			case "agent.event": {
+				if (data?.event?.type === "interrupt") break;
+				const ctx = ensureLivePhase(data);
+				if (ctx) handleEvent(data.event, ctx.agentDiv, ctx);
+				break;
+			}
+			case "run.waiting": {
+				const run = ensureLiveRun(data);
+				finalizeLivePhase(run);
+				renderInterruptApproval(data.interrupt, run);
+				break;
+			}
+			case "run.resumed": {
+				const run = ensureLiveRun(data);
+				resolveInterruptApproval(run, data.result || "已处理");
+				break;
+			}
+			case "run.stopping": {
+				const run = ensureLiveRun(data);
+				run.stopRequested = true;
+				refreshComposerState();
+				break;
+			}
+			case "run.completed": {
+				const run = ensureLiveRun(data);
+				if (data.status === "stopped" && run.ctx) {
+					markRunStopped(run.ctx.agentDiv, run.ctx);
+				}
+				finalizeLivePhase(run);
+				if (run.approvalDiv) resolveInterruptApproval(run, "已停止");
+				state.runs.delete(data.sessionId);
+				if (state.currentSession?.id === data.sessionId) {
+					switchSession(data.sessionId);
+				} else {
+					renderSessionList();
+				}
+				refreshComposerState();
+				break;
+			}
+			default:
+				console.debug("[agent-ui] 未处理的本地事件:", type, data);
+		}
+	}
+
+	function startRealtimeSync() {
+		state.eventSource?.close();
+		const source = new EventSource(
+			`/local-events?client_id=${encodeURIComponent(CLIENT_ID)}`
+		);
+		state.eventSource = source;
+		source.onmessage = (message) => {
+			try {
+				handleRealtimeEvent(JSON.parse(message.data));
+			} catch (error) {
+				console.error("本地实时事件处理失败", error);
+			}
+		};
+		source.onerror = () => {
+			console.warn("本地实时连接已断开，正在自动重连");
+		};
+	}
+
 	async function sendMessage() {
 		const sessionSnapshot = state.currentSession;
 		if (!sessionSnapshot) return;
@@ -1745,73 +1884,31 @@ import { render as renderMarkdown } from "./markdown.mjs";
 		}
 		if (state.currentSession?.id !== sessionSnapshot.id) return;
 
-		dom.userInput.value = "";
-		resizeUserInput();
-
-		// 记录用户消息
-		addMessage("user", message);
-
-		const turnContainer = document.createElement("div");
-		turnContainer.className = "stream-turn";
-		dom.chatContainer.appendChild(turnContainer);
-
-		const { div: agentDiv, cursor } = createAgentBubble(turnContainer);
-		const run = {
-			sessionId: sessionSnapshot.id,
-			session: sessionSnapshot,
-			container: turnContainer,
-			abortController: null,
-			cancelWait: null,
-			stopRequested: false,
-		};
-		const ctx = {
-			node: null,
-			extraMsgs: [],
-			toolBubbles: {},
-			toolGroup: null,
-			container: turnContainer,
-			session: sessionSnapshot,
-			run,
-			tools,
-			agentDiv,
-			turnId: "turn-" + Date.now() + "-" + Math.random().toString(36).slice(2, 8),
-		};
-		state.runs.set(sessionSnapshot.id, run);
-
-		refreshComposerState();
-
 		try {
-			await runStreamAndHandleInterrupts(
-				(c) => sendBySSE(message, agentDiv, c),
-				resumeBySSE,
-				ctx
-			);
-		} catch (err) {
-			if (!run.stopRequested && err.name !== "AbortError") {
-				appendToMessage(agentDiv, `\n[错误] ${err.message}`);
-			}
-		} finally {
-			cursor.remove();
-			if (run.stopRequested) markRunStopped(agentDiv, ctx);
-			// 会话结束：移除节点标签旁的 loading 转圈
-			setNodeLoading(agentDiv, false);
-			finalizeReasoning(agentDiv);
-			// 兜底收尾：把本轮残留的未完成工具项标记为完成
-			finalizeToolGroup(ctx);
-			// 始终写回请求发起时的会话；切换/新建会话不会再丢失旧回复。
-			persistTurn(agentDiv, ctx, sessionSnapshot);
-			// 流式结束后将 agent 气泡按 Markdown 重新渲染
-			renderAgentMarkdown(agentDiv);
-			if (state.runs.get(sessionSnapshot.id) === run) {
-				state.runs.delete(sessionSnapshot.id);
-			}
-			refreshComposerState();
+			const response = await fetch("/local-chat/invoke", {
+				method: "POST",
+				headers: {
+					Accept: "application/json",
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({
+					sessionId: sessionSnapshot.id,
+					message,
+					tools,
+					clientId: CLIENT_ID,
+				}),
+			});
+			await parseLocalResponse(response);
+			dom.userInput.value = "";
+			resizeUserInput();
+		} catch (error) {
+			alert(`发送失败：${error.message}`);
 		}
 	}
 
-	function clearChat() {
+	async function clearChat() {
 		showChatView({ renderList: false });
-		const s = SessionStore.create();
+		const s = await SessionStore.create();
 		state.currentSession = s;
 		dom.chatContainer.innerHTML = "";
 		renderSessionList();
@@ -1836,15 +1933,39 @@ import { render as renderMarkdown } from "./markdown.mjs";
 
 	// 新建会话
 	const newSessionBtn = document.getElementById("newSessionBtn");
-	if (newSessionBtn) newSessionBtn.addEventListener("click", clearChat);
+	if (newSessionBtn) {
+		newSessionBtn.addEventListener("click", () => {
+			setMobileSidebarOpen(false);
+			void clearChat();
+		});
+	}
 
 	dom.settingsBtn.addEventListener("click", () => void showSettingsView());
+	dom.mobileMenuBtn.addEventListener("click", () => {
+		setMobileSidebarOpen(!state.mobileSidebarOpen);
+	});
+	dom.mobileSidebarCloseBtn.addEventListener("click", () => {
+		setMobileSidebarOpen(false, { restoreFocus: true });
+	});
+	dom.sidebarBackdrop.addEventListener("click", () => {
+		setMobileSidebarOpen(false, { restoreFocus: true });
+	});
+	mobileLayout.addEventListener("change", () => setMobileSidebarOpen(false));
+	document.addEventListener("keydown", (event) => {
+		if (event.key === "Escape" && state.mobileSidebarOpen) {
+			setMobileSidebarOpen(false, { restoreFocus: true });
+		}
+	});
 	dom.settingsForm.addEventListener("submit", (event) => {
 		event.preventDefault();
 		void saveSettings();
 	});
 	dom.reloadSettingsBtn.addEventListener("click", () => void loadSettingsForm());
 	dom.saveRestartBtn.addEventListener("click", () => {
+		const confirmed = confirm(
+			"确定保存当前设置并重启应用吗？正在进行的会话将被停止。"
+		);
+		if (!confirmed) return;
 		void saveSettings({ restart: true });
 	});
 
@@ -1859,26 +1980,51 @@ import { render as renderMarkdown } from "./markdown.mjs";
 			}
 		});
 	}
-	if (typeof desktopBridge?.restart === "function") {
-		dom.saveRestartBtn.hidden = false;
-	}
-
+	applySettingsAccess();
 	// 暴露给控制台调试使用
-	window.clearChat = clearChat;
+	window.clearChat = () => void clearChat();
 	window.sendMessage = sendMessage;
 	window.callLocalMcpTool = callLocalMcpTool;
 
 	// ==================== 初始化 ====================
-	(function init() {
+	async function initializeRuntimeSettings() {
+		const response = await fetch("/local-settings", {
+			headers: { Accept: "application/json" },
+		});
+		const payload = await parseSettingsResponse(response);
+		const legacyBaseUrl = localStorage.getItem("agent_base_url");
+		if (
+			legacyBaseUrl &&
+			state.settingsWritable &&
+			payload.settings.agentBaseUrl === DEFAULT_CONFIG.baseUrl
+		) {
+			await desktopBridge.saveSettings({
+				...payload.settings,
+				agentBaseUrl: legacyBaseUrl,
+			});
+			localStorage.removeItem("agent_base_url");
+		}
+	}
+
+	(async function init() {
 		resizeUserInput();
+		setMobileSidebarOpen(false);
+		try {
+			await initializeRuntimeSettings();
+			await SessionStore.initialize();
+		} catch (error) {
+			alert(`无法加载本地数据：${error.message}`);
+			return;
+		}
 		const list = SessionStore.loadAll();
 		if (list.length > 0) {
 			switchSession(list[0].id);
 		} else {
-			const s = SessionStore.create();
+			const s = await SessionStore.create();
 			state.currentSession = s;
 			renderSessionList();
 			void refreshSessionWorkspace(s);
 		}
+		startRealtimeSync();
 	})();
 })();

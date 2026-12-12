@@ -1,19 +1,26 @@
 import { createReadStream, mkdirSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { createServer } from "node:http";
+import { randomUUID } from "node:crypto";
+import os from "node:os";
 import path from "node:path";
 import { spawn } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
+  DEFAULT_ALLOW_LAN_ACCESS,
+  DEFAULT_AGENT_BASE_URL,
   DEFAULT_MCP_READ_ONLY,
   DEFAULT_UI_PORT,
   loadSettings,
+  normalizeAgentBaseUrl,
   parseBoolean,
   parsePort,
-  resolveDirectoryPath,
-  saveSettings,
-  validateSettings
+  isLanAddress,
+  isRequestAddressAllowed,
+  resolveDirectoryPath
 } from "./settings.mjs";
+import { AgentRunManager } from "./agent-run-manager.mjs";
+import { SessionRepository } from "./session-store.mjs";
 import { WorkspaceManager } from "./workspace-manager.mjs";
 
 const projectRoot = path.resolve(
@@ -23,19 +30,31 @@ const projectRoot = path.resolve(
 const settingsFile = process.env.YOUR_AGENT_SETTINGS_FILE ||
   path.join(projectRoot, ".electron-data", "settings.json");
 const savedSettings = loadSettings(settingsFile, {
+  agentBaseUrl: DEFAULT_AGENT_BASE_URL,
   mcpRoot: projectRoot,
   uiPort: DEFAULT_UI_PORT,
-  mcpReadOnly: DEFAULT_MCP_READ_ONLY
+  mcpReadOnly: DEFAULT_MCP_READ_ONLY,
+  allowLanAccess: DEFAULT_ALLOW_LAN_ACCESS
 });
-const uiHost = process.env.UI_HOST || "127.0.0.1";
+const agentBaseUrl = normalizeAgentBaseUrl(
+  process.env.AGENT_BASE_URL || savedSettings.agentBaseUrl
+);
 const uiPort = parsePort(process.env.UI_PORT, savedSettings.uiPort, "UI_PORT");
 const mcpRoot = resolveDirectoryPath(
   process.env.MCP_ROOT || savedSettings.mcpRoot
 );
 const mcpReadOnly = parseBoolean(
   process.env.MCP_READ_ONLY,
-  savedSettings.mcpReadOnly
+  savedSettings.mcpReadOnly,
+  "MCP_READ_ONLY"
 );
+const allowLanAccess = parseBoolean(
+  process.env.ALLOW_LAN_ACCESS,
+  savedSettings.allowLanAccess,
+  "ALLOW_LAN_ACCESS"
+);
+const uiHost = process.env.UI_HOST ||
+  (allowLanAccess ? "0.0.0.0" : "127.0.0.1");
 const mcpServerEntry = path.resolve(
   process.env.MCP_SERVER_ENTRY ||
     path.join(
@@ -49,6 +68,9 @@ const mcpServerEntry = path.resolve(
 );
 const workspaceMappingsFile = process.env.YOUR_AGENT_WORKSPACES_FILE ||
   path.join(path.dirname(settingsFile), "workspaces.json");
+const sessionsFile = process.env.YOUR_AGENT_SESSIONS_FILE ||
+  path.join(path.dirname(settingsFile), "sessions.json");
+const serviceInstanceId = randomUUID();
 
 mkdirSync(mcpRoot, { recursive: true });
 
@@ -57,6 +79,63 @@ const workspaceManager = new WorkspaceManager({
   mappingsFile: workspaceMappingsFile,
   serverEntry: mcpServerEntry,
   readOnly: mcpReadOnly
+});
+const sessionRepository = new SessionRepository(sessionsFile);
+
+class LocalEventHub {
+  constructor() {
+    this.clients = new Set();
+    this.sequence = 0;
+    this.heartbeat = setInterval(() => {
+      for (const client of this.clients) client.write(": heartbeat\n\n");
+    }, 15000);
+    this.heartbeat.unref();
+  }
+
+  subscribe(request, response, initialData) {
+    response.writeHead(200, {
+      "Cache-Control": "no-cache, no-transform",
+      "Connection": "keep-alive",
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "X-Accel-Buffering": "no"
+    });
+    response.write("retry: 1000\n\n");
+    this.clients.add(response);
+    this.send(response, "sync.ready", initialData);
+    request.once("close", () => this.clients.delete(response));
+  }
+
+  send(response, type, data) {
+    const event = {
+      id: ++this.sequence,
+      type,
+      data,
+      timestamp: Date.now()
+    };
+    response.write(`id: ${event.id}\ndata: ${JSON.stringify(event)}\n\n`);
+  }
+
+  broadcast(type, data) {
+    for (const client of this.clients) this.send(client, type, data);
+  }
+
+  close() {
+    clearInterval(this.heartbeat);
+    for (const client of this.clients) client.end();
+    this.clients.clear();
+  }
+}
+
+const eventHub = new LocalEventHub();
+const publishSession = (session, sourceClientId = null) => {
+  eventHub.broadcast("session.updated", { session, sourceClientId });
+};
+const runManager = new AgentRunManager({
+  agentBaseUrl,
+  sessionRepository,
+  workspaceManager,
+  publishSession,
+  broadcast: (type, data) => eventHub.broadcast(type, data)
 });
 
 const mimeTypes = new Map([
@@ -93,9 +172,8 @@ function sendJson(response, status, body) {
   response.end(content);
 }
 
-function isLoopbackAddress(address) {
-  return address === "127.0.0.1" || address === "::1" ||
-    address === "::ffff:127.0.0.1";
+function sendApiError(response, error) {
+  sendJson(response, error.statusCode || 400, { error: error.message });
 }
 
 async function readJsonBody(request) {
@@ -103,7 +181,7 @@ async function readJsonBody(request) {
   let size = 0;
   for await (const chunk of request) {
     size += chunk.length;
-    if (size > 64 * 1024) throw new Error("Request body is too large");
+    if (size > 8 * 1024 * 1024) throw new Error("Request body is too large");
     chunks.push(chunk);
   }
   return JSON.parse(Buffer.concat(chunks).toString("utf8") || "{}");
@@ -175,7 +253,10 @@ async function selectNativeDirectory() {
 }
 
 function requireLocalRequest(request, response) {
-  if (isLoopbackAddress(request.socket.remoteAddress)) return true;
+  if (isRequestAddressAllowed(
+    request.socket.remoteAddress,
+    allowLanAccess
+  )) return true;
   sendJson(response, 403, { error: "Local access only" });
   return false;
 }
@@ -189,15 +270,17 @@ async function handleLocalApi(request, response, requestUrl) {
       response.end();
       return true;
     }
-    sendJson(response, 200, { ready: true });
+    sendJson(response, 200, { ready: true, instanceId: serviceInstanceId });
     return true;
   }
 
   if (requestUrl.pathname === "/local-settings") {
     const activeSettings = {
+      agentBaseUrl,
       mcpRoot,
       uiPort,
-      mcpReadOnly
+      mcpReadOnly,
+      allowLanAccess
     };
 
     if (request.method === "GET") {
@@ -209,20 +292,148 @@ async function handleLocalApi(request, response, requestUrl) {
     }
 
     if (request.method === "PUT") {
-      try {
-        const settings = validateSettings(await readJsonBody(request));
-        saveSettings(settingsFile, settings);
-        sendJson(response, 200, {
-          settings,
-          restartRequired: JSON.stringify(settings) !== JSON.stringify(activeSettings)
-        });
-      } catch (error) {
-        sendJson(response, 400, { error: error.message });
-      }
+      sendJson(response, 403, {
+        error: "Web clients cannot modify application settings"
+      });
       return true;
     }
 
     response.writeHead(405, { Allow: "GET, PUT" });
+    response.end();
+    return true;
+}
+
+  if (requestUrl.pathname === "/local-events") {
+    if (request.method !== "GET") {
+      response.writeHead(405, { Allow: "GET" });
+      response.end();
+      return true;
+    }
+    eventHub.subscribe(request, response, {
+      sessions: sessionRepository.list(),
+      runs: runManager.list()
+    });
+    return true;
+  }
+
+  if (requestUrl.pathname === "/local-runs") {
+    if (request.method !== "GET") {
+      response.writeHead(405, { Allow: "GET" });
+      response.end();
+      return true;
+    }
+    sendJson(response, 200, { runs: runManager.list() });
+    return true;
+  }
+
+  if (requestUrl.pathname === "/local-chat/invoke") {
+    if (request.method !== "POST") {
+      response.writeHead(405, { Allow: "POST" });
+      response.end();
+      return true;
+    }
+    try {
+      const run = await runManager.start(await readJsonBody(request));
+      sendJson(response, 202, { run });
+    } catch (error) {
+      sendApiError(response, error);
+    }
+    return true;
+  }
+
+  if (requestUrl.pathname === "/local-chat/resume") {
+    if (request.method !== "POST") {
+      response.writeHead(405, { Allow: "POST" });
+      response.end();
+      return true;
+    }
+    try {
+      const run = await runManager.resume(await readJsonBody(request));
+      sendJson(response, 202, { run });
+    } catch (error) {
+      sendApiError(response, error);
+    }
+    return true;
+  }
+
+  if (requestUrl.pathname === "/local-chat/cancel") {
+    if (request.method !== "POST") {
+      response.writeHead(405, { Allow: "POST" });
+      response.end();
+      return true;
+    }
+    try {
+      const run = await runManager.cancel(await readJsonBody(request));
+      sendJson(response, 202, { run });
+    } catch (error) {
+      sendApiError(response, error);
+    }
+    return true;
+  }
+
+  if (requestUrl.pathname === "/local-sessions") {
+    try {
+      if (request.method === "GET") {
+        sendJson(response, 200, { sessions: sessionRepository.list() });
+        return true;
+      }
+      if (request.method === "PUT") {
+        const body = await readJsonBody(request);
+        const session = sessionRepository.upsert(
+          body.session,
+          body.expectedRevision
+        );
+        publishSession(session, body.clientId);
+        sendJson(response, 200, { session });
+        return true;
+      }
+      if (request.method === "PATCH") {
+        const body = await readJsonBody(request);
+        const session = sessionRepository.patch(
+          body.sessionId,
+          body.changes,
+          body.expectedRevision
+        );
+        publishSession(session, body.clientId);
+        sendJson(response, 200, { session });
+        return true;
+      }
+      if (request.method === "POST") {
+        const body = await readJsonBody(request);
+        const sessions = sessionRepository.importSessions(body.sessions);
+        eventHub.broadcast("sessions.reset", {
+          sessions,
+          sourceClientId: body.clientId || null
+        });
+        sendJson(response, 200, { sessions });
+        return true;
+      }
+      if (request.method === "DELETE") {
+        const sessionId = requestUrl.searchParams.get("session_id");
+        if (runManager.has(sessionId)) {
+          const error = new Error("Session has an active run");
+          error.statusCode = 409;
+          throw error;
+        }
+        const removed = sessionRepository.remove(
+          sessionId,
+          requestUrl.searchParams.get("expected_revision") ?? undefined
+        );
+        if (removed) {
+          eventHub.broadcast("session.deleted", {
+            sessionId,
+            sourceClientId: requestUrl.searchParams.get("client_id")
+          });
+        }
+        sendJson(response, 200, { removed });
+        return true;
+      }
+    } catch (error) {
+      sendApiError(response, error);
+      return true;
+    }
+
+    response.writeHead(405, { Allow: "GET, PUT, PATCH, POST, DELETE" });
     response.end();
     return true;
   }
@@ -376,6 +587,8 @@ async function shutdown(exitCode = 0) {
   if (shuttingDown) return;
   shuttingDown = true;
 
+  await runManager.close();
+  eventHub.close();
   if (uiServer.listening) {
     await new Promise((resolve) => uiServer.close(resolve));
   }
@@ -399,10 +612,26 @@ function listenUi() {
   });
 }
 
+function listLanUrls() {
+  const urls = new Set();
+  for (const addresses of Object.values(os.networkInterfaces())) {
+    for (const address of addresses || []) {
+      if (address.family === "IPv4" && isLanAddress(address.address)) {
+        urls.add(`http://${address.address}:${uiPort}`);
+      }
+    }
+  }
+  return [...urls];
+}
+
 async function start() {
   await listenUi();
   const mode = mcpReadOnly ? "read-only" : "read-write";
   console.log(`[start] UI: http://${uiHost}:${uiPort}`);
+  console.log(`[start] LAN access: ${allowLanAccess ? "enabled" : "disabled"}`);
+  if (allowLanAccess) {
+    for (const url of listLanUrls()) console.log(`[start] LAN UI: ${url}`);
+  }
   console.log(`[start] Workspace parent: ${mcpRoot} (${mode})`);
   console.log("[start] Session MCP processes start on demand");
 }

@@ -12,7 +12,10 @@
 <aside class="sidebar">
 	<div class="sidebar-header">
 		<span>会话</span>
-		<button class="new-session" id="newSessionBtn" title="新建会话" aria-label="新建会话">＋</button>
+		<div class="sidebar-header-actions">
+			<button class="new-session" id="newSessionBtn" title="新建会话" aria-label="新建会话">＋</button>
+			<button class="mobile-sidebar-close" id="mobileSidebarCloseBtn" type="button" title="收起会话列表" aria-label="收起会话列表">×</button>
+		</div>
 	</div>
 	<div class="session-list" id="sessionList" role="list"></div>
 	<div class="sidebar-footer">
@@ -22,6 +25,8 @@
 		</button>
 	</div>
 </aside>
+<button class="sidebar-backdrop" id="sidebarBackdrop" type="button" aria-label="收起会话列表" hidden></button>
+<button class="mobile-menu-button" id="mobileMenuBtn" type="button" title="打开会话列表" aria-label="打开会话列表" aria-expanded="false">☰</button>
 
 <!-- 右侧：主聊天区 -->
 <main class="chat-main" id="chatPage">
@@ -65,6 +70,14 @@
 
 			<div class="setting-row">
 				<div class="setting-copy">
+					<label for="agentBaseUrlInput">Agent 服务地址</label>
+					<p>桌面端与浏览器共同使用的后端服务地址。</p>
+				</div>
+				<input id="agentBaseUrlInput" name="agentBaseUrl" type="url" autocomplete="url" required>
+			</div>
+
+			<div class="setting-row">
+				<div class="setting-copy">
 					<label for="mcpRootInput">默认工作空间</label>
 					<p>新建会话默认使用的本地工作目录，可由多个会话共享。</p>
 				</div>
@@ -83,17 +96,29 @@
 
 			<div class="setting-row">
 				<div class="setting-copy">
-					<label for="uiPortInput">UI_PORT</label>
+					<label for="uiPortInput">web端口</label>
 					<p>本地页面服务监听端口。</p>
 				</div>
 				<input class="port-input" id="uiPortInput" name="uiPort" type="number" min="1" max="65535" step="1" required>
 			</div>
 
+			<div class="setting-row">
+				<div class="setting-copy">
+					<label for="allowLanAccessInput">局域网访问</label>
+					<p>允许同一局域网内的设备访问 Web 页面、会话和本地工具。仅在可信网络中开启。</p>
+				</div>
+				<label class="toggle-control" title="开启后，本地服务将监听所有 IPv4 网络接口">
+					<input id="allowLanAccessInput" name="allowLanAccess" type="checkbox">
+					<span class="toggle-track" aria-hidden="true"></span>
+					<span class="toggle-label">允许局域网设备访问</span>
+				</label>
+			</div>
+
 			<div class="settings-feedback" id="settingsFeedback" role="status" aria-live="polite"></div>
 			<div class="settings-actions">
 				<button class="secondary-button" id="reloadSettingsBtn" type="button">重新加载</button>
-				<button class="secondary-button" id="saveRestartBtn" type="button" hidden>保存并重启</button>
-				<button class="primary-button" id="saveSettingsBtn" type="submit">保存设置</button>
+				<button class="danger-button" id="saveRestartBtn" type="button" hidden>保存并重启</button>
+				<button class="primary-button" id="saveSettingsBtn" type="submit" hidden>保存设置</button>
 			</div>
 		</form>
 	</div>

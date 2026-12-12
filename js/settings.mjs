@@ -9,8 +9,24 @@ import {
 import os from "node:os";
 import path from "node:path";
 
-export const DEFAULT_UI_PORT = 4173;
+export const DEFAULT_UI_PORT = 2617;
 export const DEFAULT_MCP_READ_ONLY = true;
+export const DEFAULT_ALLOW_LAN_ACCESS = false;
+export const DEFAULT_AGENT_BASE_URL = "http://127.0.0.1:8090";
+
+export function normalizeAgentBaseUrl(value) {
+  const input = String(value || "").trim().replace(/\/+$/, "");
+  let url;
+  try {
+    url = new URL(input);
+  } catch {
+    throw new Error("AGENT_BASE_URL must be a valid URL");
+  }
+  if (url.protocol !== "http:" && url.protocol !== "https:") {
+    throw new Error("AGENT_BASE_URL must use http or https");
+  }
+  return input;
+}
 
 export function parsePort(value, fallback, name) {
   if (value === undefined || value === null || value === "") return fallback;
@@ -21,12 +37,49 @@ export function parsePort(value, fallback, name) {
   return port;
 }
 
-export function parseBoolean(value, fallback) {
+export function parseBoolean(value, fallback, name = "value") {
   if (value === undefined || value === null || value === "") return fallback;
   if (typeof value === "boolean") return value;
   if (value === "true") return true;
   if (value === "false") return false;
-  throw new Error("MCP_READ_ONLY must be true or false");
+  throw new Error(`${name} must be true or false`);
+}
+
+function parseIpv4(address) {
+  const normalized = String(address || "").replace(/^::ffff:/, "");
+  const parts = normalized.split(".");
+  if (parts.length !== 4) return null;
+  const numbers = parts.map(Number);
+  return numbers.every(
+    (part, index) =>
+      Number.isInteger(part) &&
+      part >= 0 &&
+      part <= 255 &&
+      String(part) === parts[index]
+  )
+    ? numbers
+    : null;
+}
+
+export function isLoopbackAddress(address) {
+  const normalized = String(address || "").toLowerCase();
+  const ipv4 = parseIpv4(normalized);
+  return normalized === "::1" || (ipv4 && ipv4[0] === 127);
+}
+
+export function isLanAddress(address) {
+  const ipv4 = parseIpv4(address);
+  if (!ipv4) return false;
+  const [first, second] = ipv4;
+  return first === 10 ||
+    (first === 172 && second >= 16 && second <= 31) ||
+    (first === 192 && second === 168) ||
+    (first === 169 && second === 254);
+}
+
+export function isRequestAddressAllowed(address, allowLanAccess = false) {
+  return isLoopbackAddress(address) ||
+    (allowLanAccess && isLanAddress(address));
 }
 
 export function resolveDirectoryPath(value) {
@@ -50,18 +103,29 @@ export function loadSettings(filePath, defaults) {
   }
 
   const settings = {
+    agentBaseUrl: defaults.agentBaseUrl,
     mcpRoot: typeof saved.mcpRoot === "string" && saved.mcpRoot.trim()
       ? resolveDirectoryPath(saved.mcpRoot)
       : defaults.mcpRoot,
     uiPort: defaults.uiPort,
-    mcpReadOnly: defaults.mcpReadOnly
+    mcpReadOnly: defaults.mcpReadOnly,
+    allowLanAccess: defaults.allowLanAccess ?? DEFAULT_ALLOW_LAN_ACCESS
   };
 
   try {
+    settings.agentBaseUrl = normalizeAgentBaseUrl(
+      saved.agentBaseUrl || defaults.agentBaseUrl
+    );
     settings.uiPort = parsePort(saved.uiPort, defaults.uiPort, "UI_PORT");
     settings.mcpReadOnly = parseBoolean(
       saved.mcpReadOnly,
-      defaults.mcpReadOnly
+      defaults.mcpReadOnly,
+      "MCP_READ_ONLY"
+    );
+    settings.allowLanAccess = parseBoolean(
+      saved.allowLanAccess,
+      defaults.allowLanAccess ?? DEFAULT_ALLOW_LAN_ACCESS,
+      "ALLOW_LAN_ACCESS"
     );
   } catch (error) {
     console.warn(`[settings] Ignoring invalid values: ${error.message}`);
@@ -81,11 +145,16 @@ export function validateSettings(input) {
   if (typeof input.mcpReadOnly !== "boolean") {
     throw new Error("MCP_READ_ONLY must be a boolean");
   }
+  if (typeof input.allowLanAccess !== "boolean") {
+    throw new Error("ALLOW_LAN_ACCESS must be a boolean");
+  }
 
   const settings = {
+    agentBaseUrl: normalizeAgentBaseUrl(input.agentBaseUrl),
     mcpRoot: resolveDirectoryPath(input.mcpRoot),
     uiPort: parsePort(input.uiPort, undefined, "UI_PORT"),
-    mcpReadOnly: input.mcpReadOnly
+    mcpReadOnly: input.mcpReadOnly,
+    allowLanAccess: input.allowLanAccess
   };
 
   let directoryStat;
