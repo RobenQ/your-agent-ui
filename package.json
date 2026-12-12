@@ -8,6 +8,7 @@
   "main": "electron/main.mjs",
   "scripts": {
     "start": "electron .",
+    "start:win": "electron --no-sandbox --disable-gpu-sandbox --disable-features=AudioServiceSandbox .",
     "dev": "electron .",
     "start:web": "node js/start.mjs",
     "test:directory": "node --test test/directory-browser.test.mjs",
@@ -70,5 +71,8 @@
       "createStartMenuShortcut": true,
       "deleteAppDataOnUninstall": false
     }
+  },
+  "allowScripts": {
+    "electron-winstaller@5.4.0": true
   }
 }
